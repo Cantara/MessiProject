@@ -129,18 +129,16 @@ class MemoryMessiConsumer implements MessiConsumer {
 
     @Override
     public MessiCursor cursorAt(MessiMessage message) {
-        return new MemoryMessiCursor.Builder()
-                .ulid(MessiULIDUtils.toUlid(message.getUlid()))
-                .inclusive(true)
-                .build();
+        String shardId = topic.firstShard();
+        MemoryMessiShard shard = topic.shardOf(shardId);
+        return shard.cursorAt(message);
     }
 
     @Override
     public MessiCursor cursorAfter(MessiMessage message) {
-        return new MemoryMessiCursor.Builder()
-                .ulid(MessiULIDUtils.toUlid(message.getUlid()))
-                .inclusive(false)
-                .build();
+        String shardId = topic.firstShard();
+        MemoryMessiShard shard = topic.shardOf(shardId);
+        return shard.cursorAfter(message);
     }
 
     @Override

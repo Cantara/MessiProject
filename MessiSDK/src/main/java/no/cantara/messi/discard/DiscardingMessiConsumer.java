@@ -39,12 +39,12 @@ class DiscardingMessiConsumer implements MessiConsumer {
 
     @Override
     public MessiCursor cursorAt(MessiMessage message) {
-        return new DiscardingMessiCursor.Builder().build();
+        return new DiscardingMessiCursor();
     }
 
     @Override
     public MessiCursor cursorAfter(MessiMessage message) {
-        return new DiscardingMessiCursor.Builder().build();
+        return new DiscardingMessiCursor();
     }
 
     @Override
