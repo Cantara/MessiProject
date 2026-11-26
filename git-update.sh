@@ -2,13 +2,12 @@
 
 function update {
     printf "Updating $1$2... "
-    output=$(git -C ${1}/ pull --rebase 2>&1)
+    output=$(git -C ${1}/ pull --rebase --autostash 2>&1)
     handle_response
 }
 
 function clone {
     printf "Cloning $1... "
-    output=$(git clone git@github.com:cantara/${1}.git 2>&1)
     output=$(git clone git@github.com:cantara/${1}.git 2>&1)
     handle_response
 }
