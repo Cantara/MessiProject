@@ -142,17 +142,24 @@ public class KinesisMessiStreamingConsumer implements MessiStreamingConsumer {
 
     private KinesisReader atSequenceNumber(String sequenceNumber, boolean inclusive) throws InterruptedException {
         KinesisShardGraph graph = graph();
+        KinesisSequenceNumber at = KinesisSequenceNumber.parse(sequenceNumber);
         List<String> shards;
+        BigInteger number;
         try {
-            shards = graph.shardsOfSequenceNumber(new BigInteger(sequenceNumber));
+            number = new BigInteger(at.number());
         } catch (NumberFormatException e) {
             throw new MessiNotCompatibleCursorException("Not a Kinesis sequence number: " + sequenceNumber, e);
         }
-        if (shards.size() != 1) {
-            throw new MessiNotCompatibleCursorException("The sequence number " + sequenceNumber + " could be of "
-                    + shards.size() + " Kinesis shards of " + stream.name + "; use the cursor of a message instead");
+        if (at.kinesisShardId() == null) {
+            shards = graph.shardsOfSequenceNumber(number);
+        } else {
+            shards = graph.isRelevant(at.kinesisShardId()) ? List.of(at.kinesisShardId()) : List.of();
         }
-        return reader(graph, graph.complete(Map.of(shards.get(0), KinesisPosition.at(sequenceNumber, inclusive)),
+        if (shards.size() != 1) {
+            throw new MessiNotCompatibleCursorException("The sequence number " + sequenceNumber + " is of "
+                    + shards.size() + " Kinesis shards of shard " + shard.id() + " of " + stream.name);
+        }
+        return reader(graph, graph.complete(Map.of(shards.get(0), KinesisPosition.at(at.number(), inclusive)),
                 KinesisPosition.OLDEST), 0);
     }
 
