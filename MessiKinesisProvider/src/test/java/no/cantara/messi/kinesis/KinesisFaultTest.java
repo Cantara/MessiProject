@@ -1,5 +1,8 @@
 package no.cantara.messi.kinesis;
 
+import no.cantara.messi.api.MessiNoSuchExternalIdException;
+import java.time.Duration;
+import java.util.concurrent.atomic.AtomicBoolean;
 import software.amazon.awssdk.services.kinesis.model.StreamStatus;
 import software.amazon.awssdk.services.kinesis.model.ListShardsResponse;
 import software.amazon.awssdk.services.kinesis.model.ListShardsRequest;
@@ -44,6 +47,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiPredicate;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.expectThrows;
 
@@ -360,6 +364,86 @@ public class KinesisFaultTest {
             }
             ULID.Value early = MessiULIDUtils.beginningOf(System.currentTimeMillis() - 300_000);
             assertEquals(drain(shard, shard.cursorOf().ulid(early).build()), List.of("m1", "m2", "m3"));
+        }
+    }
+
+
+    @Test
+    public void thatAShardThatExpiresWhileItIsReadLeadsOn() throws Exception {
+        Faults faults = new Faults();
+        try (KinesisMessiClient client = client(faults)) {
+            String name = newTopic();
+            MessiTopic topic = client.topicOf(name);
+            MessiShard shard = topic.shardOf("0");
+            try (MessiProducer producer = topic.producer()) {
+                producer.publish(message("old", "k0"));
+                split(faults, "messi-" + name, "shardId-000000000000");
+                try (MessiStreamingConsumer consumer = shard.streamingConsumer(shard.cursorAtTrimHorizon())) {
+                    faults.expired.add("shardId-000000000000"); // before the consumer has come to its end
+                    assertEquals(consumer.receive(10, TimeUnit.SECONDS).getExternalId(), "old");
+                    producer.publish(message("new", "k0"));
+                    assertEquals(consumer.receive(10, TimeUnit.SECONDS).getExternalId(), "new");
+                    String checkpoint = consumer.currentPosition().checkpoint();
+                    assertEquals(drain(shard, shard.cursorOfCheckpoint(checkpoint)), List.of());
+                }
+            }
+        }
+    }
+
+    @Test
+    public void thatAUlidCursorAfterAQuietTimeFindsWhatCameFirstInAnyKinesisShard() throws Exception {
+        Faults faults = new Faults();
+        try (KinesisMessiClient client = client(faults)) {
+            String name = newTopic();
+            MessiTopic topic = client.topicOf(name);
+            MessiShard shard = topic.shardOf("0");
+            topic.producer().close(); // creates the stream
+            split(faults, "messi-" + name, "shardId-000000000000");
+            MessiMessage[] messages = new MessiMessage[8]; // keys on both sides of the split
+            for (int i = 0; i < messages.length; i++) {
+                messages[i] = message("m" + i, "k" + i);
+            }
+            try (MessiProducer producer = topic.producer()) {
+                for (MessiMessage message : messages) {
+                    producer.publish(message);
+                    Thread.sleep(20);
+                }
+            }
+            ULID.Value early = MessiULIDUtils.beginningOf(System.currentTimeMillis() - 300_000);
+            assertEquals(drain(shard, shard.cursorOf().ulid(early).build()),
+                    Stream.of(messages).map(MessiMessage::getExternalId).toList());
+        }
+    }
+
+    @Test
+    public void thatSearchesEndOnAStreamThatIsNeverQuiet() throws Exception {
+        Faults faults = new Faults();
+        try (KinesisMessiClient client = client(faults)) {
+            MessiTopic topic = client.topicOf(newTopic());
+            MessiShard shard = topic.shardOf("0");
+            AtomicBoolean stop = new AtomicBoolean();
+            try (MessiProducer producer = topic.producer()) {
+                producer.publish(message("first", "k"));
+                Thread busy = new Thread(() -> {
+                    while (!stop.get()) {
+                        producer.publish(message("noise", "k"));
+                    }
+                });
+                busy.start();
+                try {
+                    long start = System.nanoTime();
+                    shard.streamingConsumer(shard.cursorOf().ulid(MessiULIDUtils.beginningOf(System.currentTimeMillis())).build()).close();
+                    shard.streamingConsumer(shard.cursorOf()
+                            .ulid(MessiULIDUtils.beginningOf(System.currentTimeMillis() + 300_000)).build()).close();
+                    expectThrows(MessiNoSuchExternalIdException.class, () -> shard.streamingConsumer(shard.cursorOf()
+                            .externalId("not there", Instant.now(), Duration.ofHours(1)).build()));
+                    long seconds = TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - start);
+                    assertTrue(seconds < 20, "searching took " + seconds + " s");
+                } finally {
+                    stop.set(true);
+                    busy.join();
+                }
+            }
         }
     }
 

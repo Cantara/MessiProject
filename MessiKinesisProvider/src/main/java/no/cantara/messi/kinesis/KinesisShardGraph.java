@@ -87,8 +87,19 @@ final class KinesisShardGraph {
         return ancestors;
     }
 
+    /**
+     * The shards that followed one, whether or not it is still retained itself.
+     */
     List<String> childrenOf(String shardId) {
-        return relevant.keySet().stream().filter(id -> parentsOf(id).contains(shardId)).toList();
+        return relevant.values().stream()
+                .filter(shard -> shardId.equals(shard.parentShardId()) || shardId.equals(shard.adjacentParentShardId()))
+                .map(Shard::shardId)
+                .toList();
+    }
+
+    boolean isOpen(String shardId) {
+        Shard shard = all.get(shardId);
+        return shard != null && shard.sequenceNumberRange().endingSequenceNumber() == null;
     }
 
     List<String> openShards() {

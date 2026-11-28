@@ -39,6 +39,7 @@ public class KinesisMessiStreamingConsumer implements MessiStreamingConsumer {
     static final long ULID_SEARCH_MILLIS = TimeUnit.MINUTES.toMillis(1);
     // a record arrives after its ULID was made, by the time it takes to send it
     private static final long ARRIVAL_LAG_MILLIS = TimeUnit.SECONDS.toMillis(30);
+    private static final long SEARCH_PAST_BEGINNING_MILLIS = TimeUnit.MINUTES.toMillis(1); // more than clocks differ
 
     private final KinesisMessiShard shard;
     private final KinesisStream stream;
@@ -165,9 +166,14 @@ public class KinesisMessiStreamingConsumer implements MessiStreamingConsumer {
         KinesisReader.Fetched exact = null;
         KinesisReader.Fetched later = null;
         KinesisReader.Fetched fetched;
+        long begun = System.currentTimeMillis();
         while ((fetched = next(scan)) != null) {
+            if (fetched.arrival() > begun + SEARCH_PAST_BEGINNING_MILLIS) {
+                scan.drop(fetched.shardId());
+                continue;
+            }
             if (exact != null && fetched.arrival() > exact.arrival()
-                    || later != null && fetched.arrival() > until) {
+                    || later != null && fetched.arrival() > Math.max(until, later.arrival())) {
                 scan.drop(fetched.shardId()); // nothing better follows in this shard
                 continue;
             }
@@ -194,8 +200,9 @@ public class KinesisMessiStreamingConsumer implements MessiStreamingConsumer {
         KinesisReader scan = readerOfAll(KinesisPosition.time(Math.max(1, from)), 0);
         KinesisReader.Fetched found = null;
         KinesisReader.Fetched fetched;
+        long end = Math.min(to + ARRIVAL_LAG_MILLIS, System.currentTimeMillis() + SEARCH_PAST_BEGINNING_MILLIS);
         while ((fetched = next(scan)) != null) {
-            if (fetched.arrival() > to + ARRIVAL_LAG_MILLIS || found != null && fetched.arrival() > found.arrival()) {
+            if (fetched.arrival() > end || found != null && fetched.arrival() > found.arrival()) {
                 scan.drop(fetched.shardId());
                 continue;
             }
@@ -224,7 +231,7 @@ public class KinesisMessiStreamingConsumer implements MessiStreamingConsumer {
     }
 
     /**
-     * @return the next record of a search, or null when all there is has been read
+     * @return the next record of a search, or null when all there was has been read
      */
     private static KinesisReader.Fetched next(KinesisReader scan) throws InterruptedException {
         while (true) {
@@ -232,7 +239,7 @@ public class KinesisMessiStreamingConsumer implements MessiStreamingConsumer {
             if (fetched != null) {
                 return fetched;
             }
-            if (scan.isCaughtUp()) {
+            if (scan.isSearched()) {
                 return null;
             }
             if (!scan.fetch()) {

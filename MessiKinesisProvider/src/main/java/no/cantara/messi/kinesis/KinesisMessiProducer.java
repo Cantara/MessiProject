@@ -75,6 +75,12 @@ public class KinesisMessiProducer implements MessiProducer {
     public void publish(MessiMessage... messages) throws MessiClosedException {
         requireOpen();
         MessiMessages.requireNonNull(messages);
+        try {
+            async.awaitSubmitted();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new MessiException("Interrupted while waiting for publishAsync", e);
+        }
         send(messages);
     }
 
