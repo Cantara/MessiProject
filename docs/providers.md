@@ -165,8 +165,8 @@ before it are done, so order holds per partition key. Closed Kinesis shards that
 **Cursors.** A checkpoint holds a position for each Kinesis shard being read. Keep `currentPosition()` to resume: the
 cursor of a message says nothing about the Kinesis shards beside its own, and starts them at the time it arrived. A
 cursor at a ULID starts looking one minute before the ULID's time. Time positions compare your clock with the
-service's, so keep clocks synchronised. `providerSequenceNumber` is refused where it could belong to several Kinesis
-shards. There is no last message; `cursorAfterLastMessage()` is "from now".
+service's, so keep clocks synchronised. `provider.sequenceNumber` of a message is `<Kinesis shard>:<number>`;
+`providerSequenceNumber` also takes a bare number, and refuses it where it could belong to several Kinesis shards. There is no last message; `cursorAfterLastMessage()` is "from now".
 
 **Publishing.** A request holds one message per partition key, so that a retry cannot reorder a key. With
 `publish.order=batched` it holds as many as fit: faster with few keys, but a refused record can then arrive after a

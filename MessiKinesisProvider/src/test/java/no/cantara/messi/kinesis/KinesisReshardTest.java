@@ -38,6 +38,10 @@ public class KinesisReshardTest {
 
     private static final int KEYS = 8;
 
+    private static String kinesisShardOf(MessiMessage message) {
+        return KinesisSequenceNumber.parse(message.getProvider().getSequenceNumber()).kinesisShardId();
+    }
+
     private static String newTopic() {
         return "reshard-" + UUID.randomUUID().toString().substring(0, 13);
     }
@@ -161,7 +165,7 @@ public class KinesisReshardTest {
             }
             assertEquals(ids(received), expected(0, 4));
             assertOrderPerKey(received);
-            assertEquals(received.stream().map(m -> m.getProvider().getShardId()).distinct().count(), 3, "parent and two children");
+            assertEquals(received.stream().map(KinesisReshardTest::kinesisShardOf).distinct().count(), 3, "parent and two children");
             assertEquals(topic.shards(), List.of("0"), "the shards of Messi stay as they are");
         }
     }
@@ -196,7 +200,7 @@ public class KinesisReshardTest {
             List<MessiMessage> rest = drain(shard, shard.cursorOfCheckpoint(shard.cursorAfter(inRound1).checkpoint()));
             assertTrue(ids(rest).containsAll(expected(2, 2)), ids(rest).toString());
             assertTrue(!ids(rest).contains(inRound1.getExternalId()));
-            assertTrue(rest.stream().noneMatch(m -> m.getProvider().getShardId().equals(parent)));
+            assertTrue(rest.stream().noneMatch(m -> kinesisShardOf(m).equals(parent)));
             assertOrderPerKey(rest);
 
             // a head consumer reads only the open shards

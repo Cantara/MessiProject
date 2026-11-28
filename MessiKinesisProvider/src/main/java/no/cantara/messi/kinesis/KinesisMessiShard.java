@@ -79,8 +79,12 @@ public class KinesisMessiShard implements MessiShard {
         if (!KinesisReader.TECHNOLOGY.equals(provider.getTechnology()) || !provider.hasShardId() || !provider.hasSequenceNumber()) {
             throw new IllegalArgumentException("The message was not received from Kinesis");
         }
-        // whether the Kinesis shard holds records of this shard is checked when the cursor is used
-        return KinesisMessiCursor.ofMessage(id, provider.getShardId(), provider.getSequenceNumber(), inclusive,
+        KinesisSequenceNumber at = KinesisSequenceNumber.parse(provider.getSequenceNumber());
+        if (at.kinesisShardId() == null) {
+            throw new IllegalArgumentException("Not a sequence number of a message from Kinesis: " + at);
+        }
+        // a message of another shard of Messi makes a cursor of that shard, refused when it is used here
+        return KinesisMessiCursor.ofMessage(provider.getShardId(), at.kinesisShardId(), at.number(), inclusive,
                 provider.getPublishedTimestamp());
     }
 

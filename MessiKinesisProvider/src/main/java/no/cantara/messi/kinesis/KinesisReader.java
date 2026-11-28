@@ -284,7 +284,8 @@ final class KinesisReader {
                 return;
             }
             buffer.add(new Fetched(MessiMessages.stored(message, MessiULIDUtils.toUlid(message.getUlid()), TECHNOLOGY,
-                    reader.shardId, record.sequenceNumber(), arrival), reader.shardId, record.sequenceNumber(), arrival));
+                    Integer.toString(slice.index()), new KinesisSequenceNumber(reader.shardId, record.sequenceNumber()).toString(),
+                    arrival), reader.shardId, record.sequenceNumber(), arrival));
         } catch (InvalidProtocolBufferException e) {
             skipped.incrementAndGet();
             log.warn("Skipping record {} of shard {} of {}, which is not a Messi message: {}",

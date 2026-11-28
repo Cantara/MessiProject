@@ -117,7 +117,8 @@ public class KinesisMessiCursor implements MessiCursor {
 
     private Single single() {
         if (positions == null && type == MessiCursorStartingPointType.AT_PROVIDER_SEQUENCE) {
-            return new Single(null, KinesisPosition.at(sequenceNumber, inclusive));
+            KinesisSequenceNumber at = KinesisSequenceNumber.parse(sequenceNumber);
+            return new Single(at.kinesisShardId(), KinesisPosition.at(at.number(), inclusive));
         }
         if (positions == null || positions.size() != 1 || !positions.values().iterator().next().hasSequenceNumber()) {
             throw new MessiNotCompatibleCursorException("Only cursors at one sequence number can be compared: " + this);
