@@ -237,6 +237,7 @@ public class KinesisMessiStreamingConsumer implements MessiStreamingConsumer {
     @Override
     public MessiMessage receive(int timeout, TimeUnit unit) throws InterruptedException, MessiClosedException {
         long deadline = System.nanoTime() + unit.toNanos(Math.max(0, timeout)); // compared by difference: may wrap
+        async.settle();
         lock.lockInterruptibly();
         try {
             while (true) {
@@ -308,6 +309,7 @@ public class KinesisMessiStreamingConsumer implements MessiStreamingConsumer {
 
     @Override
     public KinesisMessiCursor currentPosition() {
+        async.settle();
         lock.lock();
         try {
             return new KinesisMessiCursor(shard.id(), reader.positions());
@@ -321,6 +323,7 @@ public class KinesisMessiStreamingConsumer implements MessiStreamingConsumer {
      */
     @Override
     public void seek(long timestamp) {
+        async.settle();
         lock.lock();
         try {
             requireOpen();
