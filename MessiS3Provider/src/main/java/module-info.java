@@ -3,6 +3,7 @@ module messi.provider.s3 {
     requires transitive messi.avro;
     requires property.config;
 
+    requires jdk.net; // the HTTP client of the AWS SDK needs it, and does not say so
     requires software.amazon.awssdk.auth;
     requires software.amazon.awssdk.awscore;
     requires software.amazon.awssdk.core;
