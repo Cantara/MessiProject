@@ -5,6 +5,7 @@ module messi.provider.sqs {
     requires de.huxhorn.sulky.ulid;
     requires com.google.protobuf;
     requires com.google.protobuf.util;
+    requires jdk.net; // the HTTP client of the AWS SDK needs it, and does not say so
     requires software.amazon.awssdk.auth;
     requires software.amazon.awssdk.awscore;
     requires software.amazon.awssdk.core;
