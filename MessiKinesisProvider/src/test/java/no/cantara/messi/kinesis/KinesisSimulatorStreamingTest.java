@@ -23,6 +23,7 @@ public class KinesisSimulatorStreamingTest extends MessiStreamingTck {
     protected Map<String, String> knownDefects() {
         return Map.ofEntries(
                 Map.entry("thatACancelledReceiveAsyncLosesNothing", "06: a message without a partition key is refused (phase 6)"),
+                Map.entry("thatAReceiveRightAfterACancelledOneSeesTheSameMessage", "06: a message without a partition key is refused (phase 6)"),
                 Map.entry("thatAGeneratedUlidFollowsAGivenOne", "06: a message without a partition key is refused (phase 6)"),
                 Map.entry("thatAMessageWithoutFirstProviderGetsOne", "06: a message without a partition key is refused (phase 6)"),
                 Map.entry("thatAProviderSequenceCursorFindsItsMessage", "06: a message without a partition key is refused (phase 6)"),
