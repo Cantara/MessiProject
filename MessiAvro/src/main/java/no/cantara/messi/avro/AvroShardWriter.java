@@ -99,8 +99,7 @@ final class AvroShardWriter {
     private final Path folder;
     private final FileChannel lockChannel;
     private final FileLock folderLock;
-    // fair: a flush switches back-pressure off while it waits, so publishers must not be able to overtake it
-    private final ReentrantLock appendLock = new ReentrantLock(true);
+    private final ReentrantLock appendLock = new ReentrantLock();
 
     // guarded by appendLock
     private AvroSegments.Tail tail; // the last segment this writer sealed or found
@@ -111,7 +110,8 @@ final class AvroShardWriter {
     // guarded by this
     private final Deque<Sealed> pending = new ArrayDeque<>();
     private boolean uploading;
-    private int flushing; // while someone flushes, publishing does not hold back: the flush has its own time limit
+    // while someone flushes, publishing does not hold back: the flush has its own time limit. Written under this
+    private volatile int flushing;
     private RuntimeException failure;
     private boolean failureReported;
     private boolean leftBehind; // messages of a finished publish call are not in the store
@@ -234,6 +234,7 @@ final class AvroShardWriter {
      * @return the messages as stored
      */
     List<MessiMessage> publish(MessiMessage[] messages) {
+        letFlushesPass();
         appendLock.lock();
         try {
             if (closed) {
@@ -474,6 +475,29 @@ final class AvroShardWriter {
     }
 
     /**
+     * A flush switches back-pressure off while it waits for the append lock, and the lock is not fair. Publishers that
+     * come meanwhile wait here, or they could keep overtaking the flush and let the backlog grow without bound.
+     */
+    private void letFlushesPass() {
+        if (flushing == 0) {
+            return;
+        }
+        boolean interrupted = false;
+        synchronized (this) {
+            while (flushing > 0) {
+                try {
+                    wait();
+                } catch (InterruptedException e) {
+                    interrupted = true; // as short a wait as the one for the lock, which cannot be interrupted
+                }
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
      * @param closing take no further appends
      * @return the last segment to wait for, or {@code CLOSED_BEFORE}
      */
@@ -501,6 +525,7 @@ final class AvroShardWriter {
         } finally {
             synchronized (this) {
                 flushing--;
+                notifyAll();
             }
         }
     }
