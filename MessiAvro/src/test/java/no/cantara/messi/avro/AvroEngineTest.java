@@ -642,18 +642,22 @@ public class AvroEngineTest {
         MessiProducer busy = client.topicOf(TOPIC).producer();
         closing.publish(message("a"));
         AtomicBoolean stop = new AtomicBoolean();
-        Thread publisher = new Thread(() -> {
+        // several of them: with one, a close that publishers can overtake still gets through most of the time
+        Runnable publishing = () -> {
             while (!stop.get()) {
                 busy.publish(message("b"));
             }
-        });
-        publisher.start();
+        };
+        List<Thread> publishers = IntStream.range(0, 8).mapToObj(i -> new Thread(publishing)).collect(Collectors.toList());
+        publishers.forEach(Thread::start);
         try {
             Thread.sleep(200);
             closing.close();
         } finally {
             stop.set(true);
-            publisher.join();
+            for (Thread publisher : publishers) {
+                publisher.join();
+            }
             busy.close();
         }
     }
