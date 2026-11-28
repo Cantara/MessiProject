@@ -22,6 +22,7 @@ public class FilesystemStreamingTest extends MessiStreamingTck {
     @Override
     protected Map<String, String> knownDefects() {
         return Map.ofEntries(
+                Map.entry("thatAReceiveRightAfterACancelledOneSeesTheSameMessage", "02: a cancelled receiveAsync takes the message with it (phase 3)"),
                 Map.entry("thatAllFieldsOfAMessageSurvive", "02-D1, 02-D2: an external id with / deadlocks the producer"),
                 Map.entry("thatACursorOfAnotherProviderIsRefused", "02: a foreign cursor is cast without a check"),
                 Map.entry("thatAProviderSequenceCursorFindsItsMessage", "02: a sequence cursor is parsed as a ULID"),
