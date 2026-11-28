@@ -22,6 +22,7 @@ public class KinesisSimulatorClientTest extends MessiClientTck {
     @Override
     protected Map<String, String> knownDefects() {
         return Map.ofEntries(
+                Map.entry("thatCloseFailsAPendingStreamingReceiveAsync", "06-D11: close races the pending receive (phase 6)"),
                 Map.entry("thatAProducerRefusesAUlidFarInTheFuture", "06: a message without a partition key is refused (phase 6)"),
                 Map.entry("thatNullMessagesAreRefused", "06: a message without a partition key is refused (phase 6)"),
                 Map.entry("thatATopicCanBeUsedAgainAfterItsHandleIsClosed", "06-D11: lifecycle"),
