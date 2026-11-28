@@ -141,6 +141,7 @@ public class AvroMessiStreamingConsumer implements MessiStreamingConsumer {
     @Override
     public MessiMessage receive(int timeout, TimeUnit unit) throws InterruptedException, MessiClosedException {
         long deadline = System.nanoTime() + unit.toNanos(timeout);
+        async.settle();
         while (true) {
             if (Thread.interrupted()) {
                 throw new InterruptedException();
@@ -245,6 +246,7 @@ public class AvroMessiStreamingConsumer implements MessiStreamingConsumer {
 
     @Override
     public AvroMessiCursor currentPosition() {
+        async.settle();
         lock.lock();
         try {
             AvroMessiCursor.Builder cursor = shard.cursorOf();
@@ -262,6 +264,7 @@ public class AvroMessiStreamingConsumer implements MessiStreamingConsumer {
 
     @Override
     public void seek(long timestamp) {
+        async.settle();
         lock.lock();
         try {
             requireOpen();
