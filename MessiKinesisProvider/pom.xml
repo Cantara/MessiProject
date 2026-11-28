@@ -259,6 +259,13 @@
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
                 <version>3.6.1</version>
+                <configuration>
+                    <!-- The *Tck classes are tests; surefire's default patterns skip them. -->
+                    <includes>
+                        <include>**/*Test.java</include>
+                        <include>**/*Tck.java</include>
+                    </includes>
+                </configuration>
             </plugin>
         </plugins>
     </build>
