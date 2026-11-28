@@ -21,6 +21,13 @@ import software.amazon.awssdk.services.sqs.model.SendMessageBatchRequestEntry;
 import software.amazon.awssdk.services.sqs.model.SendMessageBatchResponse;
 import software.amazon.awssdk.services.sqs.model.SendMessageBatchResultEntry;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.Set;
+import java.util.UUID;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -32,6 +39,10 @@ import java.util.function.Consumer;
 /**
  * Sends in batches within the limits of SQS. A message that SQS could not take is sent again, with the same ULID, a
  * bounded number of times. Because an answer can be lost after SQS stored a message, a message can arrive twice.
+ * <p>
+ * On a FIFO queue the message group is the ordering group of the message, else its partition key, else one group for
+ * the rest. A deduplication id of its own per message and publish call lets SQS drop the copy that a repeated request
+ * would make, while publishing the same message again still stores it again.
  */
 public class SQSMessiProducer implements MessiProducer {
 
@@ -60,7 +71,12 @@ public class SQSMessiProducer implements MessiProducer {
         this.async = new MessiSerialExecutor("messi-sqs-producer-" + topic);
     }
 
-    private record Outgoing(MessiMessage message, String body, MessageAttributeValue publishedAt, int size) {
+    /**
+     * @param group           the message group on a FIFO queue, else null
+     * @param deduplicationId as above
+     */
+    private record Outgoing(MessiMessage message, String body, MessageAttributeValue publishedAt, int size,
+                            String group, String deduplicationId) {
     }
 
     @Override
@@ -106,9 +122,14 @@ public class SQSMessiProducer implements MessiProducer {
         int next = 0;
         while (next < outgoing.size() && failure == null) {
             List<Outgoing> batch = new ArrayList<>();
+            Set<String> groups = new HashSet<>();
             int bytes = 0;
             while (next < outgoing.size() && batch.size() < MAX_BATCH_ENTRIES
                     && (batch.isEmpty() || bytes + outgoing.get(next).size() <= MAX_BATCH_BYTES)) {
+                String group = outgoing.get(next).group();
+                if (group != null && !groups.add(group) && !settings.batchSameGroup()) {
+                    break;
+                }
                 bytes += outgoing.get(next).size();
                 batch.add(outgoing.get(next++));
             }
@@ -150,7 +171,9 @@ public class SQSMessiProducer implements MessiProducer {
                 throw new IllegalArgumentException("A message of " + size + " bytes is larger than SQS takes ("
                         + MAX_MESSAGE_BYTES + "), external id: " + message.getExternalId());
             }
-            outgoing.add(new Outgoing(identified, body, publishedAt, size));
+            outgoing.add(new Outgoing(identified, body, publishedAt, size,
+                    settings.fifo() ? messageGroup(identified) : null,
+                    settings.fifo() ? UUID.randomUUID().toString() : null));
         }
         return outgoing;
     }
@@ -202,12 +225,33 @@ public class SQSMessiProducer implements MessiProducer {
         return failure != null ? failure : new MessiException("SQS did not answer for all messages of a batch");
     }
 
+    /**
+     * SQS takes at most 128 visible ASCII characters; another name is replaced by its digest, which keeps its messages
+     * together all the same.
+     */
+    static String messageGroup(MessiMessage message) {
+        String group = message.hasOrdering() && !message.getOrdering().getGroup().isEmpty()
+                ? message.getOrdering().getGroup()
+                : message.hasPartitionKey() && !message.getPartitionKey().isEmpty() ? message.getPartitionKey() : "messi";
+        if (group.matches("[!-~]{1,128}")) {
+            return group;
+        }
+        try {
+            return "sha256-" + HexFormat.of().formatHex(
+                    MessageDigest.getInstance("SHA-256").digest(group.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     private static List<SendMessageBatchRequestEntry> entries(Map<String, Outgoing> pending) {
         return pending.entrySet().stream()
                 .map(entry -> SendMessageBatchRequestEntry.builder()
                         .id(entry.getKey())
                         .messageBody(entry.getValue().body())
                         .messageAttributes(Map.of(SQSMessageCodec.PUBLISHED_AT, entry.getValue().publishedAt()))
+                        .messageGroupId(entry.getValue().group())
+                        .messageDeduplicationId(entry.getValue().deduplicationId())
                         .build())
                 .toList();
     }

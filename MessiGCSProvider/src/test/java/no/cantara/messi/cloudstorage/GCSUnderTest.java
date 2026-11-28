@@ -61,11 +61,20 @@ final class GCSUnderTest {
     }
 
     static MessiClient create(String bucket) {
+        return create(bucket, 1);
+    }
+
+    static MessiClient sharded(int shards) {
+        return create(BUCKET, shards);
+    }
+
+    private static MessiClient create(String bucket, int shards) {
         try {
             Path temp = Files.createTempDirectory(Files.createDirectories(Paths.get("target")), "tck-");
             ApplicationProperties configuration = ApplicationProperties.builder()
                     .values()
                     .put("local-temp-folder", temp.toString())
+                    .put("shard.count", Integer.toString(shards))
                     .put("avro-file.max.seconds", "1")
                     .put("avro-file.max.bytes", Long.toString(64 * 1024))
                     .put("poll-interval.ms", "50")

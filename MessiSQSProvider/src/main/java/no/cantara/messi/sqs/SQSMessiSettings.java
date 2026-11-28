@@ -14,6 +14,10 @@ import no.cantara.messi.api.MessiULIDUtils;
  * @param publishAttempts          {@code publish.attempts}
  * @param publishBackoffMillis     {@code publish.backoff.ms}: the first pause between attempts, doubled each time
  * @param futureToleranceMillis    {@code ulid.future.tolerance.ms}
+ * @param fifo                     {@code queue.fifo}: topics are FIFO queues, whose names end in {@code .fifo}
+ * @param batchSameGroup           {@code publish.order}, of FIFO queues: {@code strict} (false) never sends two messages
+ *                                 of a message group in a request, so that a retry cannot reorder them;
+ *                                 {@code batched} (true) is faster and may reorder when SQS refuses part of a request
  */
 public record SQSMessiSettings(String queuePrefix,
                                boolean autocreate,
@@ -23,7 +27,9 @@ public record SQSMessiSettings(String queuePrefix,
                                int longPollSeconds,
                                int publishAttempts,
                                long publishBackoffMillis,
-                               long futureToleranceMillis) {
+                               long futureToleranceMillis,
+                               boolean fifo,
+                               boolean batchSameGroup) {
 
     public SQSMessiSettings {
         require(visibilityTimeoutSeconds >= 0 && visibilityTimeoutSeconds <= 43_200, "queue.visibility-timeout-seconds must be 0 to 43200");
@@ -35,6 +41,9 @@ public record SQSMessiSettings(String queuePrefix,
     }
 
     public static SQSMessiSettings of(ApplicationProperties configuration) {
+        String order = configuration.get("publish.order", "strict");
+        require(order.equalsIgnoreCase("strict") || order.equalsIgnoreCase("batched"),
+                "publish.order must be 'strict' or 'batched': " + order);
         return new SQSMessiSettings(
                 configuration.get("queue.prefix", ""),
                 Boolean.parseBoolean(configuration.get("queue.autocreate", "false")),
@@ -44,7 +53,9 @@ public record SQSMessiSettings(String queuePrefix,
                 Math.toIntExact(number(configuration, "queue.long-poll-seconds", 4)),
                 Math.toIntExact(number(configuration, "publish.attempts", 5)),
                 number(configuration, "publish.backoff.ms", 100),
-                number(configuration, "ulid.future.tolerance.ms", MessiULIDUtils.DEFAULT_FUTURE_TOLERANCE_MILLIS));
+                number(configuration, "ulid.future.tolerance.ms", MessiULIDUtils.DEFAULT_FUTURE_TOLERANCE_MILLIS),
+                Boolean.parseBoolean(configuration.get("queue.fifo", "false")),
+                order.equalsIgnoreCase("batched"));
     }
 
     private static long number(ApplicationProperties configuration, String key, long defaultValue) {

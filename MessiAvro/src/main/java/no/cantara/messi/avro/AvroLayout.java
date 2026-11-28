@@ -4,8 +4,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.regex.Pattern;
 
 /**
- * The keys of a store: {@code <topic>/shards/<shard>/segments/<19 digits>.avro} and
- * {@code <topic>/metadata/k<hex of the key>}. The same keys in every store, so a topic can be copied from one to
+ * The keys of a store: {@code <topic>/shards/<shard>/segments/<19 digits>.avro},
+ * {@code <topic>/metadata/k<hex of the key>} and {@code <topic>/shard-count}. The same keys in every store, so a topic can be copied from one to
  * another.
  */
 final class AvroLayout {
@@ -48,6 +48,13 @@ final class AvroLayout {
 
     static String segmentKey(String topic, String shardId, long segment) {
         return topicFolder(topic) + "/shards/" + shardId + "/segments/" + segmentName(segment) + ".avro";
+    }
+
+    /**
+     * Holds the number of shards of the topic, as digits. Topics of 1.0 have one shard and no such object.
+     */
+    static String shardCountKey(String topic) {
+        return topicFolder(topic) + "/shard-count";
     }
 
     static String segmentName(long segment) {

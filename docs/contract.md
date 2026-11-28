@@ -28,7 +28,9 @@ MessiClient ─ topicOf(name) ─> MessiTopic ─ shardOf(id) ─> MessiShard �
 - Closing is idempotent. Closing a parent closes every child, and `isClosed()` of each says so.
 - A call on a closed object throws `MessiClosedException`.
 - Closing a consumer wakes a blocked `receive` with `MessiClosedException` and fails pending futures with it.
-- Closing a producer first finishes what `publishAsync` had accepted.
+- Closing a producer first finishes what `publishAsync` had accepted. If messages of a finished call could not be
+  stored, closing throws.
+- `publish` waits for the `publishAsync` calls the producer accepted before it, so it cannot overtake them.
 
 ## Interrupts and errors
 
@@ -58,6 +60,7 @@ does not have is `UnsupportedOperationException`.
 - The provider fills in `provider` (technology, publish time, shard id, sequence number where it has one) and sets
   `firstProvider` if the message has none. A message copied between providers keeps where it came from.
 - The external id is free text. No provider uses it in a file or object name.
+- `ordering` (group and sequence number) is carried as it is. Only SQS FIFO queues act on it.
 
 ## Shards
 
@@ -68,6 +71,9 @@ does not have is `UnsupportedOperationException`.
   key goes to shard `0`. Kinesis routes the same way and gives AWS a hash key inside
   the shard's own part of the hash key space, so a topic's shards stay the same when its stream is split and merged.
 - Order holds per shard, not across shards.
+- A checkpoint of one shard is refused on another.
+- The number of shards of a topic is fixed when it is created.
+- A consumer reads one shard. `MessiTopicCheckpoint` holds the checkpoint of each shard of a topic as one string.
 
 ## Streaming consumers
 

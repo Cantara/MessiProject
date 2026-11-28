@@ -33,6 +33,7 @@ instructions: |
     opaque and belongs to one provider and shard.
   - File and object store providers show a message to consumers when its window is uploaded, not when publish returns.
   - Queuing handles must be acked.
+  - A topic can have several shards (shard.count on filesystem/s3/gcs); read each, and keep a MessiTopicCheckpoint.
   - Features a provider lacks throw UnsupportedOperationException.
   - The deprecated client.consumer()/client.producer() API does not exist in 1.0.
 

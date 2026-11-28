@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString;
 import de.huxhorn.sulky.ulid.ULID;
 import no.cantara.messi.api.MessiException;
 import no.cantara.messi.api.MessiNoSuchExternalIdException;
+import no.cantara.messi.api.MessiPartialPublishException;
 import no.cantara.messi.api.MessiProducer;
 import no.cantara.messi.api.MessiShard;
 import no.cantara.messi.api.MessiStreamingConsumer;
@@ -11,6 +12,7 @@ import no.cantara.messi.api.MessiTopic;
 import no.cantara.messi.api.MessiULIDUtils;
 import no.cantara.messi.api.MessiWriterConflictException;
 import no.cantara.messi.protos.MessiMessage;
+import no.cantara.messi.spi.MessiShardRouter;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -76,11 +78,12 @@ public class AvroEngineTest {
         long closeTimeout = 20;
         int attempts = 3;
         String codec;
+        int shards = 1;
     }
 
     private AvroMessiClient client(String temp, Settings s) {
         AvroMessiClient client = new AvroMessiClient(store, new AvroSettings(root.resolve(temp), s.maxSeconds, s.maxBytes,
-                4096, s.maxPending, s.closeTimeout, 20, 30_000, s.attempts, s.codec), "test");
+                4096, s.maxPending, s.closeTimeout, 20, 30_000, s.attempts, s.codec, s.shards), "test");
         clients.add(client);
         return client;
     }
@@ -562,6 +565,154 @@ public class AvroEngineTest {
         assertTrue(Files.exists(copy), "left as it is");
         assertNull(shardOf(elsewhere).lastMessage());
         store = first;
+    }
+
+    // ---- shards
+
+    private static MessiMessage keyed(String externalId, String partitionKey) {
+        return message(externalId).toBuilder().setPartitionKey(partitionKey).build();
+    }
+
+    /**
+     * A partition key that the router sends to the shard.
+     */
+    private static String keyOf(int shard, int shardCount) {
+        for (int i = 0; ; i++) {
+            if (MessiShardRouter.shardIndexOf("k" + i, shardCount) == shard) {
+                return "k" + i;
+            }
+        }
+    }
+
+    private AvroMessiClient sharded(String temp, int shards) {
+        Settings s = new Settings();
+        s.shards = shards;
+        return client(temp, s);
+    }
+
+    private static List<String> readShard(MessiTopic topic, String shardId, int expected) throws InterruptedException {
+        MessiShard shard = topic.shardOf(shardId);
+        List<String> ids = new ArrayList<>();
+        try (MessiStreamingConsumer consumer = shard.streamingConsumer(shard.cursorAtTrimHorizon())) {
+            for (int i = 0; i < expected; i++) {
+                ids.add(consumer.receive(5, TimeUnit.SECONDS).getExternalId());
+            }
+            assertNull(consumer.receive(100, TimeUnit.MILLISECONDS));
+        }
+        return ids;
+    }
+
+    @Test
+    public void thatATopicKeepsTheShardCountItWasCreatedWith() throws Exception {
+        MessiTopic reader = sharded("reader", 8).topicOf(TOPIC);
+        assertEquals(reader.shards().size(), 8, "a topic that is not there yet");
+        assertNull(store.get("topic/shard-count"), "reading creates nothing");
+
+        try (MessiProducer producer = sharded("a", 2).topicOf(TOPIC).producer()) {
+            producer.publish(keyed("first", keyOf(1, 2)));
+        }
+        assertEquals(reader.shards(), List.of("0", "1"));
+        assertThrows(IllegalArgumentException.class, () -> reader.shardOf("2"));
+        assertThrows(IllegalArgumentException.class, () -> reader.shardOf("01"));
+        try (MessiProducer producer = sharded("b", 8).topicOf(TOPIC).producer()) {
+            producer.publish(keyed("second", keyOf(1, 2)));
+        }
+        assertEquals(readShard(reader, "1", 2), List.of("first", "second"));
+        assertEquals(reader.metadata().keys(), java.util.Set.of(), "the count is not user metadata");
+    }
+
+    @Test
+    public void thatATopicWithoutAShardCountHasOne() throws Exception {
+        try (MessiProducer producer = client("a").topicOf(TOPIC).producer()) {
+            producer.publish(message("old"));
+        }
+        store.delete("topic/shard-count"); // as 1.0 left it
+        assertEquals(sharded("b", 4).topicOf(TOPIC).shards(), List.of("0"));
+        try (MessiProducer producer = sharded("c", 4).topicOf(TOPIC).producer()) {
+            producer.publish(keyed("new", keyOf(3, 4)));
+        }
+        assertEquals(readShard(sharded("d", 4).topicOf(TOPIC), "0", 2), List.of("old", "new"));
+        assertEquals(new String(store.get("topic/shard-count")), "1");
+    }
+
+    @Test
+    public void thatTwoProcessesCanWriteDifferentShards() throws Exception {
+        MessiProducer first = sharded("a", 2).topicOf(TOPIC).producer();
+        MessiProducer second = sharded("b", 2).topicOf(TOPIC).producer();
+        first.publish(keyed("a0", keyOf(0, 2)));
+        second.publish(keyed("b0", keyOf(1, 2)));
+        first.publish(keyed("a1", keyOf(0, 2)));
+        second.publish(keyed("b1", keyOf(1, 2)));
+        first.close();
+        second.close();
+        MessiTopic topic = sharded("c", 2).topicOf(TOPIC);
+        assertEquals(readShard(topic, "0", 2), List.of("a0", "a1"));
+        assertEquals(readShard(topic, "1", 2), List.of("b0", "b1"));
+    }
+
+    @Test
+    public void thatTheSameShardStillHasOneWriter() {
+        MessiProducer first = sharded("a", 2).topicOf(TOPIC).producer();
+        MessiProducer second = sharded("b", 2).topicOf(TOPIC).producer();
+        first.publish(keyed("first", keyOf(0, 2)));
+        second.publish(keyed("second", keyOf(0, 2)));
+        first.close();
+        assertThrows(MessiWriterConflictException.class, second::close);
+    }
+
+    @Test
+    public void thatACallOverSeveralShardsCanBePartlyPublished() throws Exception {
+        Settings everyCallItsOwnSegment = new Settings();
+        everyCallItsOwnSegment.shards = 2;
+        everyCallItsOwnSegment.maxBytes = 1;
+        MessiProducer producer = client("a", everyCallItsOwnSegment).topicOf(TOPIC).producer();
+        producer.publish(keyed("first", keyOf(1, 2)));
+        while (!store.exists("topic/shards/1/segments/0000000000000000000.avro")) {
+            Thread.sleep(10);
+        }
+        try (MessiProducer other = sharded("b", 2).topicOf(TOPIC).producer()) {
+            other.publish(keyed("other", keyOf(1, 2))); // takes the next segment of shard 1
+        }
+
+        MessiPartialPublishException e = expectThrows(MessiPartialPublishException.class,
+                () -> producer.publish(keyed("kept", keyOf(0, 2)), keyed("lost", keyOf(1, 2))));
+        assertTrue(e.getCause() instanceof MessiWriterConflictException, String.valueOf(e.getCause()));
+        assertEquals(e.published().stream().map(MessiMessage::getExternalId).toList(), List.of("kept"));
+        assertEquals(e.unpublished().stream().map(MessiMessage::getExternalId).toList(), List.of("lost"));
+        assertTrue(e.published().get(0).hasUlid() && e.unpublished().get(0).hasUlid());
+        producer.close(); // the conflict was reported, and nothing is left behind
+        assertEquals(readShard(sharded("reader", 2).topicOf(TOPIC), "0", 1), List.of("kept"));
+    }
+
+    @Test
+    public void thatARefusedCallStoresNothingInAnyShard() throws Exception {
+        MessiTopic topic = sharded("a", 2).topicOf(TOPIC);
+        try (MessiProducer producer = topic.producer()) {
+            MessiMessage tooFarAhead = message("ahead", MessiULIDUtils.beginningOf(System.currentTimeMillis() + 3_600_000))
+                    .toBuilder().setPartitionKey(keyOf(1, 2)).build();
+            assertThrows(IllegalArgumentException.class,
+                    () -> producer.publish(keyed("ok", keyOf(0, 2)), tooFarAhead));
+        }
+        assertEquals(readShard(topic, "0", 0), List.of());
+        assertEquals(store.segments(), List.of());
+    }
+
+    @Test
+    public void thatLeftoversOfEveryShardAreRecovered() throws Exception {
+        AvroMessiClient first = sharded("a", 4);
+        MessiProducer producer = first.topicOf(TOPIC).producer();
+        producer.publish(keyed("s3", keyOf(3, 4)), keyed("s1", keyOf(1, 4)));
+        store.beforeCreate = key -> {
+            throw new IOException("the store is down");
+        };
+        assertThrows(MessiException.class, producer::close);
+        store.beforeCreate = key -> {
+        };
+
+        try (MessiProducer recovering = sharded("a", 4).topicOf(TOPIC).producer()) {
+            assertEquals(readShard(sharded("reader", 4).topicOf(TOPIC), "3", 1), List.of("s3"));
+            assertEquals(readShard(sharded("reader2", 4).topicOf(TOPIC), "1", 1), List.of("s1"));
+        }
     }
 
     @Test

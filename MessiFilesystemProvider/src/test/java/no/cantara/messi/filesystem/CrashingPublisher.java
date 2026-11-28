@@ -45,7 +45,7 @@ public class CrashingPublisher {
      * Small windows and a store that dawdles, so that a kill lands during publishing, sealing and uploading alike.
      */
     static AvroMessiClient client(Path root) {
-        AvroSettings settings = new AvroSettings(root.resolve("tmp"), 3600, 3_000, 1_000, 3, 30, 20, 30_000, 3, null);
+        AvroSettings settings = new AvroSettings(root.resolve("tmp"), 3600, 3_000, 1_000, 3, 30, 20, 30_000, 3, null, 1);
         return new AvroMessiClient(new SlowStore(new FilesystemAvroStore(root.resolve("store"))), settings, "filesystem");
     }
 

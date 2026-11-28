@@ -252,6 +252,69 @@ public abstract class MessiStreamingTck extends AbstractMessiTck {
 
     @Test
     @Requires({Capability.STREAMING, Capability.RETAINS})
+    public void thatPublishDoesNotOvertakePublishAsync() throws Exception {
+        List<String> ids = new ArrayList<>();
+        try (MessiProducer producer = topic.producer()) {
+            for (int i = 0; i < 20; i++) {
+                ids.add("async" + i);
+                producer.publishAsync(message("async" + i));
+            }
+            ids.add("sync");
+            producer.publish(message("sync"));
+        }
+        try (MessiStreamingConsumer consumer = fromOldest()) {
+            assertEquals(externalIds(receive(consumer, ids.size())), ids);
+        }
+    }
+
+    @Test
+    @Requires({Capability.STREAMING, Capability.RETAINS})
+    public void thatClosingAProducerFinishesWhatPublishAsyncAccepted() throws Exception {
+        List<String> ids = new ArrayList<>();
+        List<CompletableFuture<Void>> futures = new ArrayList<>();
+        try (MessiProducer producer = topic.producer()) {
+            for (int i = 0; i < 20; i++) {
+                ids.add("m" + i);
+                futures.add(producer.publishAsync(message("m" + i)));
+            }
+        }
+        for (CompletableFuture<Void> future : futures) {
+            assertTrue(future.isDone() && !future.isCompletedExceptionally(), "published when close returned");
+        }
+        try (MessiStreamingConsumer consumer = fromOldest()) {
+            assertEquals(externalIds(receive(consumer, ids.size())), ids);
+        }
+    }
+
+    @Test
+    @Requires({Capability.STREAMING, Capability.RETAINS})
+    public void thatARefusedCallStoresNothing() throws Exception {
+        MessiMessage future = message("future").toBuilder()
+                .setUlid(no.cantara.messi.api.MessiULIDUtils.toMessiUlid(
+                        no.cantara.messi.api.MessiULIDUtils.beginningOf(System.currentTimeMillis() + 3_600_000)))
+                .build();
+        try (MessiProducer producer = topic.producer()) {
+            assertThrows(IllegalArgumentException.class, () -> producer.publish(message("good"), future));
+            producer.publish(message("after"));
+        }
+        try (MessiStreamingConsumer consumer = fromOldest()) {
+            assertEquals(externalIds(receive(consumer, 1)), List.of("after"));
+        }
+    }
+
+    @Test
+    @Requires({Capability.STREAMING, Capability.RETAINS})
+    public void thatReceiveKeepsItsTimeoutBesideAPendingReceiveAsync() throws Exception {
+        try (MessiStreamingConsumer consumer = fromOldest()) {
+            consumer.receiveAsync();
+            long start = System.nanoTime();
+            assertNull(receiveNothing(consumer));
+            assertTrue(System.nanoTime() - start < patience().toNanos() / 2, "receive did not keep its timeout");
+        }
+    }
+
+    @Test
+    @Requires({Capability.STREAMING, Capability.RETAINS})
     public void thatConcurrentPublishingLosesNothing() throws Exception {
         int threads = 4;
         int each = 25;

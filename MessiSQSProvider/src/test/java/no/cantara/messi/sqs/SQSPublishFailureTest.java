@@ -42,6 +42,7 @@ public class SQSPublishFailureTest {
         private final Function<Integer, Function<SendMessageBatchRequestEntry, BatchResultErrorEntry>> script;
         final List<List<String>> batches = new ArrayList<>();
         final List<String> stored = new ArrayList<>();
+        final List<List<SendMessageBatchRequestEntry>> requests = new ArrayList<>();
 
         private ScriptedSqs(Function<Integer, Function<SendMessageBatchRequestEntry, BatchResultErrorEntry>> script) {
             this.script = script;
@@ -55,6 +56,7 @@ public class SQSPublishFailureTest {
         @Override
         public SendMessageBatchResponse sendMessageBatch(SendMessageBatchRequest request) {
             batches.add(request.entries().stream().map(SendMessageBatchRequestEntry::messageBody).toList());
+            requests.add(request.entries());
             Function<SendMessageBatchRequestEntry, BatchResultErrorEntry> answer = script.apply(batches.size());
             List<SendMessageBatchResultEntry> successful = new ArrayList<>();
             List<BatchResultErrorEntry> failed = new ArrayList<>();
@@ -94,7 +96,7 @@ public class SQSPublishFailureTest {
     }
 
     private static SQSMessiClient client(SqsClient sqs) {
-        return new SQSMessiClient(sqs, new SQSMessiSettings("", false, 30, 5, "-dlq", 1, 3, 1, 30_000));
+        return new SQSMessiClient(sqs, new SQSMessiSettings("", false, 30, 5, "-dlq", 1, 3, 1, 30_000, false, false));
     }
 
     private static MessiMessage[] messages(int count) {
@@ -208,5 +210,26 @@ public class SQSPublishFailureTest {
             expectThrows(IllegalArgumentException.class, () -> producer.publish(messages(1)[0], large));
         }
         assertEquals(sqs.batches.size(), 0);
+    }
+
+    @Test
+    public void thatAFifoRetryKeepsItsDeduplicationIdAndCannotReorderAGroup() {
+        ScriptedSqs sqs = new ScriptedSqs(batch -> entry -> batch == 1 && is(entry, "m0") ? failure(entry, false) : null);
+        try (SQSMessiClient client = new SQSMessiClient(sqs,
+                new SQSMessiSettings("", false, 30, 5, "-dlq", 1, 3, 1, 30_000, true, false));
+             MessiProducer producer = client.topicOf("t").producer()) {
+            MessiMessage[] messages = messages(3); // m0 and m2 in one group, m1 in another
+            messages[1] = messages[1].toBuilder().setPartitionKey("other").build();
+            producer.publish(messages);
+            assertEquals(sqs.requests.stream().map(List::size).toList(), List.of(2, 1, 1), "m2 waits for m0");
+            assertEquals(sqs.requests.get(1).get(0).messageDeduplicationId(),
+                    sqs.requests.get(0).get(0).messageDeduplicationId());
+            assertEquals(sqs.requests.get(0).stream().map(SendMessageBatchRequestEntry::messageGroupId).toList(),
+                    List.of("messi", "other"));
+
+            producer.publish(messages[0]);
+            assertTrue(!sqs.requests.get(3).get(0).messageDeduplicationId()
+                    .equals(sqs.requests.get(0).get(0).messageDeduplicationId()), "published again is stored again");
+        }
     }
 }

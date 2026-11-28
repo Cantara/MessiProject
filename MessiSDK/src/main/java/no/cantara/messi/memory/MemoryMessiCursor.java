@@ -44,7 +44,8 @@ public class MemoryMessiCursor implements MessiCursor {
         if (type != MessiCursorStartingPointType.AT_ULID || ulid == null) {
             throw new IllegalStateException("Unable to checkpoint cursor that is not created from a compatible consumer");
         }
-        return ulid + ":" + inclusive;
+        // shard 0 is left out, so that a checkpoint of a topic with one shard stays as it was
+        return ulid + ":" + inclusive + (shardId == null || shardId.equals("0") ? "" : ":" + shardId);
     }
 
     @Override
@@ -143,12 +144,13 @@ public class MemoryMessiCursor implements MessiCursor {
         public Builder checkpoint(String checkpoint) {
             Objects.requireNonNull(checkpoint);
             String[] parts = checkpoint.split(":", -1);
-            if (parts.length != 2 || !(parts[1].equals("true") || parts[1].equals("false"))) {
+            if (parts.length < 2 || parts.length > 3 || !(parts[1].equals("true") || parts[1].equals("false"))) {
                 throw new IllegalArgumentException("checkpoint is not valid: " + checkpoint);
             }
             this.type = MessiCursorStartingPointType.AT_ULID;
             this.ulid = ULID.parseULID(parts[0]);
             this.inclusive = Boolean.parseBoolean(parts[1]);
+            this.shardId = parts.length == 3 ? parts[2] : "0"; // a consumer of another shard refuses the cursor
             return this;
         }
 
