@@ -2,60 +2,42 @@ package no.cantara.messi.kinesis;
 
 import no.cantara.messi.api.MessiClosedException;
 import no.cantara.messi.api.MessiCursor;
+import no.cantara.messi.api.MessiNotCompatibleCursorException;
 import no.cantara.messi.api.MessiShard;
 import no.cantara.messi.api.MessiStreamingConsumer;
 import no.cantara.messi.protos.MessiMessage;
 import no.cantara.messi.protos.MessiProvider;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import software.amazon.awssdk.services.kinesis.KinesisAsyncClient;
 
-import java.time.Duration;
 import java.time.Instant;
-import java.time.temporal.ChronoUnit;
 import java.util.Objects;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
+/**
+ * A fixed part of the hash key space of the stream of a topic, see {@link KinesisSlice}. Kinesis cannot say what its
+ * last record is, so there is no last message.
+ */
 public class KinesisMessiShard implements MessiShard {
 
-    private static Logger log = LoggerFactory.getLogger(KinesisMessiShard.class);
+    private final KinesisMessiTopic topic;
+    private final String id;
+    private final KinesisSlice slice;
+    private final Set<KinesisMessiStreamingConsumer> consumers = ConcurrentHashMap.newKeySet();
+    private volatile boolean closed;
 
-    static final AtomicInteger nextScheduledThreadId = new AtomicInteger();
-    static final ScheduledExecutorService scheduledExecutor = Executors.newScheduledThreadPool(2, runnable ->
-            new Thread(runnable, "scheduled-kinesis-consumer-" + nextScheduledThreadId.incrementAndGet()));
-
-    final KinesisMessiTopic messiTopic;
-    final String shardId;
-    final KinesisAsyncClient kinesisAsyncClient;
-    final String streamName;
-    final String topicName;
-
-    final CopyOnWriteArrayList<KinesisMessiStreamingConsumer> consumers = new CopyOnWriteArrayList<>();
-
-    final AtomicBoolean closed = new AtomicBoolean();
-    final int pollIntervalMs;
-
-    public KinesisMessiShard(KinesisMessiTopic messiTopic, String shardId, KinesisAsyncClient kinesisAsyncClient, String streamName, String topicName, int pollIntervalMs) {
-        this.messiTopic = messiTopic;
-        this.shardId = shardId;
-        this.kinesisAsyncClient = kinesisAsyncClient;
-        this.streamName = streamName;
-        this.topicName = topicName;
-        this.pollIntervalMs = pollIntervalMs;
+    KinesisMessiShard(KinesisMessiTopic topic, KinesisSlice slice) {
+        this.topic = topic;
+        this.slice = slice;
+        this.id = Integer.toString(slice.index());
     }
 
     @Override
     public String id() {
-        return shardId;
+        return id;
     }
 
-    @Override
-    public boolean isClosed() {
-        return closed.get();
+    KinesisSlice slice() {
+        return slice;
     }
 
     @Override
@@ -64,125 +46,95 @@ public class KinesisMessiShard implements MessiShard {
     }
 
     @Override
-    public MessiStreamingConsumer streamingConsumer(MessiCursor cursor) {
-        if (closed.get()) {
-            throw new MessiClosedException();
+    public synchronized MessiStreamingConsumer streamingConsumer(MessiCursor cursor) {
+        if (closed) {
+            throw new MessiClosedException("The shard handle is closed");
         }
-        if (!(cursor instanceof KinesisMessiCursor)) {
-            throw new IllegalArgumentException("cursor must be of type " + KinesisMessiCursor.class.getName());
+        if (!(cursor instanceof KinesisMessiCursor kinesisCursor)) {
+            throw new MessiNotCompatibleCursorException("Not a cursor of the Kinesis provider: " + cursor);
         }
-        KinesisMessiCursor initialPosition = (KinesisMessiCursor) cursor;
-        KinesisStreamingBuffer kinesisConsumerBuffer = new KinesisStreamingBuffer(scheduledExecutor, kinesisAsyncClient, streamName, initialPosition.shardId, pollIntervalMs, Duration.of(1, ChronoUnit.MINUTES), initialPosition);
-        KinesisMessiStreamingConsumer consumer = new KinesisMessiStreamingConsumer(this, kinesisConsumerBuffer, topicName, initialPosition, pollIntervalMs);
+        if (kinesisCursor.shardId != null && !kinesisCursor.shardId.equals(id)) {
+            throw new MessiNotCompatibleCursorException(
+                    "A cursor of shard " + kinesisCursor.shardId + " cannot be used on shard " + id);
+        }
+        KinesisMessiStreamingConsumer consumer = new KinesisMessiStreamingConsumer(this, topic.stream(), kinesisCursor,
+                consumers::remove);
         consumers.add(consumer);
         return consumer;
     }
 
     @Override
-    public KinesisMessiCursor.Builder cursorOf() {
-        return new KinesisMessiCursor.Builder()
-                .shardId(shardId);
+    public MessiCursor.Builder cursorOf() {
+        return new KinesisMessiCursor.Builder().shardId(id);
     }
 
     @Override
     public KinesisMessiCursor cursorOfCheckpoint(String checkpoint) {
-        KinesisMessiCursor cursor = new KinesisMessiCursor.Builder()
-                .checkpoint(checkpoint)
-                .build();
-        return cursor;
+        return new KinesisMessiCursor.Builder().checkpoint(checkpoint).build();
+    }
+
+    private KinesisMessiCursor cursorOfMessage(MessiMessage message, boolean inclusive) {
+        Objects.requireNonNull(message);
+        MessiProvider provider = message.getProvider();
+        if (!KinesisReader.TECHNOLOGY.equals(provider.getTechnology()) || !provider.hasShardId() || !provider.hasSequenceNumber()) {
+            throw new IllegalArgumentException("The message was not received from Kinesis");
+        }
+        KinesisSequenceNumber at = KinesisSequenceNumber.parse(provider.getSequenceNumber());
+        if (at.kinesisShardId() == null) {
+            throw new IllegalArgumentException("Not a sequence number of a message from Kinesis: " + at);
+        }
+        // a message of another shard of Messi makes a cursor of that shard, refused when it is used here
+        return KinesisMessiCursor.ofMessage(provider.getShardId(), at.kinesisShardId(), at.number(), inclusive,
+                provider.getPublishedTimestamp());
     }
 
     @Override
-    public KinesisMessiCursor cursorAt(MessiMessage messiMessage) {
-        Objects.requireNonNull(messiMessage);
-        if (!messiMessage.hasProvider()) {
-            throw new IllegalArgumentException("Provided message does not have 'provider'");
-        }
-        MessiProvider provider = messiMessage.getProvider();
-        if (!provider.hasShardId()) {
-            throw new IllegalArgumentException("Provided message does not have 'provider.shardId'");
-        }
-        if (!provider.hasPublishedTimestamp()) {
-            throw new IllegalArgumentException("Provided message does not have 'provider.publishedTimestamp'");
-        }
-        if (!provider.hasSequenceNumber()) {
-            throw new IllegalArgumentException("Provided message does not have 'provider.sequenceNumber'");
-        }
-        if (!shardId.equals(provider.getShardId())) {
-            throw new IllegalArgumentException("The 'provider.shardId' of provided message does not match the shardId of the consumer");
-        }
-        return new KinesisMessiCursor.Builder()
-                .shardId(shardId)
-                .providerTimestamp(Instant.ofEpochMilli(provider.getPublishedTimestamp()))
-                .providerSequenceNumber(provider.getSequenceNumber())
-                .inclusive(true)
-                .build();
+    public KinesisMessiCursor cursorAt(MessiMessage message) {
+        return cursorOfMessage(message, true);
     }
 
     @Override
-    public KinesisMessiCursor cursorAfter(MessiMessage messiMessage) {
-        Objects.requireNonNull(messiMessage);
-        if (!messiMessage.hasProvider()) {
-            throw new IllegalArgumentException("Provided message does not have 'provider'");
-        }
-        MessiProvider provider = messiMessage.getProvider();
-        if (!provider.hasShardId()) {
-            throw new IllegalArgumentException("Provided message does not have 'provider.shardId'");
-        }
-        if (!provider.hasPublishedTimestamp()) {
-            throw new IllegalArgumentException("Provided message does not have 'provider.publishedTimestamp'");
-        }
-        if (!provider.hasSequenceNumber()) {
-            throw new IllegalArgumentException("Provided message does not have 'provider.sequenceNumber'");
-        }
-        if (!shardId.equals(provider.getShardId())) {
-            throw new IllegalArgumentException("The 'provider.shardId' of provided message does not match the shardId of the consumer");
-        }
-        return new KinesisMessiCursor.Builder()
-                .shardId(shardId)
-                .providerTimestamp(Instant.ofEpochMilli(provider.getPublishedTimestamp()))
-                .providerSequenceNumber(provider.getSequenceNumber())
-                .inclusive(false)
-                .build();
+    public KinesisMessiCursor cursorAfter(MessiMessage message) {
+        return cursorOfMessage(message, false);
     }
 
     @Override
-    public KinesisMessiCursor cursorAtLastMessage() throws MessiClosedException {
-        throw new UnsupportedOperationException("Kinesis does not support putting cursor at last-message, only after/now. Use timestamp based cursor instead");
+    public MessiCursor cursorAtLastMessage() {
+        throw new UnsupportedOperationException("Kinesis cannot tell which record is the last");
+    }
+
+    /**
+     * The time of the call: records that arrive from now on.
+     */
+    @Override
+    public MessiCursor cursorAfterLastMessage() {
+        return cursorOf().providerTimestamp(Instant.now()).inclusive(true).build();
     }
 
     @Override
-    public KinesisMessiCursor cursorAfterLastMessage() throws MessiClosedException {
-        return cursorOf()
-                .now()
-                .build();
+    public MessiCursor cursorHead() {
+        return cursorOf().now().build();
     }
 
     @Override
-    public KinesisMessiCursor cursorHead() {
-        return cursorOf()
-                .now()
-                .build();
-    }
-
-    @Override
-    public KinesisMessiCursor cursorAtTrimHorizon() {
-        return cursorOf()
-                .oldest()
-                .build();
+    public MessiCursor cursorAtTrimHorizon() {
+        return cursorOf().oldest().build();
     }
 
     @Override
     public KinesisMessiTopic topic() {
-        return messiTopic;
+        return topic;
     }
 
     @Override
-    public void close() {
-        closed.set(true);
-        for (KinesisMessiStreamingConsumer consumer : consumers) {
-            consumer.close();
-        }
+    public boolean isClosed() {
+        return closed;
+    }
+
+    @Override
+    public synchronized void close() {
+        closed = true;
+        consumers.forEach(KinesisMessiStreamingConsumer::close);
         consumers.clear();
     }
 }

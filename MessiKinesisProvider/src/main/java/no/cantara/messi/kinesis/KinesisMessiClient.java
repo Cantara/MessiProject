@@ -1,61 +1,68 @@
 package no.cantara.messi.kinesis;
 
 import no.cantara.messi.api.MessiClient;
-import no.cantara.messi.api.MessiCursor;
-import no.cantara.messi.api.MessiMetadataClient;
-import no.cantara.messi.api.MessiTopic;
-import no.cantara.messi.protos.MessiMessage;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import software.amazon.awssdk.services.kinesis.KinesisAsyncClient;
+import no.cantara.messi.api.MessiClosedException;
+import software.amazon.awssdk.services.kinesis.KinesisClient;
 
-import java.nio.file.Path;
-import java.util.List;
+import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 
+/**
+ * Topics as Kinesis data streams, one each.
+ */
 public class KinesisMessiClient implements MessiClient {
 
-    private static Logger log = LoggerFactory.getLogger(KinesisMessiClient.class);
+    final KinesisClient kinesis;
+    final KinesisMessiSettings settings;
+    private final Map<String, KinesisMessiTopic> topics = new HashMap<>();
+    private final Map<String, KinesisStream> streams = new ConcurrentHashMap<>();
+    private volatile boolean closed;
 
-    final KinesisAsyncClient kinesisAsyncClient;
-    final String streamName;
-    final Path kinesisCheckpointsFolder;
-    final int pollIntervalMs;
-
-    final AtomicBoolean closed = new AtomicBoolean();
-
-    final Map<String, KinesisMessiTopic> topicByName = new ConcurrentHashMap<>();
-
-    public KinesisMessiClient(KinesisAsyncClient kinesisAsyncClient, String streamName, Path kinesisCheckpointsFolder, int pollIntervalMs) {
-        this.kinesisAsyncClient = kinesisAsyncClient;
-        this.streamName = streamName;
-        this.kinesisCheckpointsFolder = kinesisCheckpointsFolder;
-        this.pollIntervalMs = pollIntervalMs;
+    /**
+     * @param kinesis closed together with the client
+     */
+    public KinesisMessiClient(KinesisClient kinesis, KinesisMessiSettings settings) {
+        this.kinesis = Objects.requireNonNull(kinesis);
+        this.settings = Objects.requireNonNull(settings);
     }
 
     @Override
-    public MessiTopic topicOf(String name) {
-        return topicByName.computeIfAbsent(name, topicName -> new KinesisMessiTopic(this, topicName, kinesisAsyncClient, streamName, pollIntervalMs));
+    public synchronized KinesisMessiTopic topicOf(String name) {
+        Objects.requireNonNull(name, "name");
+        if (closed) {
+            throw new MessiClosedException("The client is closed");
+        }
+        KinesisMessiTopic topic = topics.get(name);
+        if (topic == null || topic.isClosed()) {
+            topic = new KinesisMessiTopic(this, name);
+            topics.put(name, topic);
+        }
+        return topic;
+    }
+
+    KinesisStream stream(String topic) {
+        return streams.computeIfAbsent(topic, name -> new KinesisStream(kinesis, settings, name));
     }
 
     @Override
     public boolean isClosed() {
-        return closed.get();
+        return closed;
     }
 
     @Override
     public void close() {
-        closed.set(true);
-        for (KinesisMessiTopic topic : topicByName.values()) {
-            topic.close();
+        Map<String, KinesisMessiTopic> toClose;
+        synchronized (this) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            toClose = new HashMap<>(topics);
+            topics.clear();
         }
-        topicByName.clear();
-        kinesisAsyncClient.close();
-    }
-
-        public MessiMetadataClient metadata(String topic) {
-        throw new UnsupportedOperationException("Kinesis provider does not support metadata-client");
+        toClose.values().forEach(KinesisMessiTopic::close);
+        kinesis.close();
     }
 }
