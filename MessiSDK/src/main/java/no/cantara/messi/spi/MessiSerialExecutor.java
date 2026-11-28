@@ -5,8 +5,11 @@ import no.cantara.messi.api.MessiClosedException;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -27,7 +30,7 @@ public final class MessiSerialExecutor {
 
     private final String name;
     private final Set<CompletableFuture<?>> pending = ConcurrentHashMap.newKeySet();
-    private ExecutorService executor;
+    private ThreadPoolExecutor executor;
     private volatile Thread thread;
     private volatile boolean closed;
     private final Object running = new Object();
@@ -48,7 +51,7 @@ public final class MessiSerialExecutor {
             return future;
         }
         if (executor == null) {
-            executor = Executors.newSingleThreadExecutor(runnable -> {
+            executor = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(), runnable -> {
                 Thread t = new Thread(runnable, name);
                 t.setDaemon(true);
                 thread = t;
@@ -111,10 +114,35 @@ public final class MessiSerialExecutor {
     }
 
     /**
-     * Fail what is waiting with {@link MessiClosedException} and stop. For consumers.
+     * Wait until what was submitted before this call has run, so that a synchronous publish does not overtake
+     * asynchronous ones. Returns at once on the executor's own thread.
      */
-    public void cancelAndClose() {
-        ExecutorService toStop;
+    public void awaitSubmitted() throws InterruptedException {
+        Future<?> marker;
+        synchronized (this) {
+            if (executor == null || Thread.currentThread() == thread) {
+                return;
+            }
+            try {
+                marker = executor.submit(() -> {
+                });
+            } catch (RejectedExecutionException e) {
+                return; // closed: close() waits for what was accepted
+            }
+        }
+        try {
+            marker.get();
+        } catch (ExecutionException e) {
+            throw new IllegalStateException(e); // the marker does nothing
+        }
+    }
+
+    /**
+     * Fail what is waiting with {@link MessiClosedException} and take nothing more, without waiting. For closing
+     * several consumers at once: cancel each, then {@link #cancelAndClose()} each.
+     */
+    public void cancel() {
+        ThreadPoolExecutor toStop;
         synchronized (this) {
             closed = true;
             toStop = executor;
@@ -122,34 +150,71 @@ public final class MessiSerialExecutor {
         for (CompletableFuture<?> future : pending) {
             future.completeExceptionally(new MessiClosedException(name + " was closed"));
         }
-        shutdownAndWait(toStop, 5);
+        if (toStop != null) {
+            toStop.shutdown();
+        }
     }
 
     /**
-     * Let what was submitted finish, then stop. For producers.
+     * Fail what is waiting with {@link MessiClosedException} and stop. For consumers.
+     */
+    public void cancelAndClose() {
+        cancelAndClose(5, TimeUnit.SECONDS);
+    }
+
+    /**
+     * As {@link #cancelAndClose()}, waiting at most the given time for a task that is running.
+     */
+    public void cancelAndClose(long timeout, TimeUnit unit) {
+        cancel();
+        ThreadPoolExecutor toStop;
+        synchronized (this) {
+            toStop = executor;
+        }
+        if (toStop == null || Thread.currentThread() == thread) {
+            return; // closed from one of the tasks, or from an action attached to its future
+        }
+        try {
+            if (!toStop.awaitTermination(timeout, unit)) {
+                toStop.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Let what was submitted finish, then stop. For producers. An interrupt does not end the wait: what was accepted
+     * is not to be dropped. Called from one of the tasks, or from an action attached to its future, it runs the others
+     * itself.
      */
     public void drainAndClose() {
-        ExecutorService toStop;
+        ThreadPoolExecutor toStop;
         synchronized (this) {
             closed = true;
             toStop = executor;
         }
-        shutdownAndWait(toStop, Long.MAX_VALUE);
-    }
-
-    private void shutdownAndWait(ExecutorService toStop, long seconds) {
         if (toStop == null) {
             return;
         }
         toStop.shutdown();
         if (Thread.currentThread() == thread) {
-            return; // closed from one of the tasks, or from an action attached to its future
-        }
-        try {
-            if (!toStop.awaitTermination(seconds, TimeUnit.SECONDS)) {
-                toStop.shutdownNow();
+            for (Runnable queued = toStop.getQueue().poll(); queued != null; queued = toStop.getQueue().poll()) {
+                queued.run();
             }
-        } catch (InterruptedException e) {
+            return;
+        }
+        boolean interrupted = false;
+        while (true) {
+            try {
+                if (toStop.awaitTermination(1, TimeUnit.DAYS)) {
+                    break;
+                }
+            } catch (InterruptedException e) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) {
             Thread.currentThread().interrupt();
         }
     }
