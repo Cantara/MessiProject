@@ -1,37 +1,27 @@
 package no.cantara.messi.sqs;
 
 import no.cantara.messi.api.MessiClosedException;
-import no.cantara.messi.api.MessiCursor;
 import no.cantara.messi.api.MessiMetadataClient;
 import no.cantara.messi.api.MessiProducer;
-import no.cantara.messi.api.MessiQueuingConsumer;
-import no.cantara.messi.api.MessiShard;
 import no.cantara.messi.api.MessiTopic;
-import no.cantara.messi.protos.MessiMessage;
-import software.amazon.awssdk.services.sqs.SqsClient;
 
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
+/**
+ * A handle on the queue of a topic.
+ */
 public class SQSMessiTopic implements MessiTopic {
 
-    final SQSMessiClient messiClient;
-    final String name;
-    final SqsClient sqsClient;
-    final String queueNamePrefix;
-    final boolean autocreateQueue;
+    private final SQSMessiClient client;
+    private final String name;
+    private final Set<SQSMessiProducer> producers = ConcurrentHashMap.newKeySet();
+    private SQSMessiShard shard;
+    private volatile boolean closed;
 
-    final AtomicBoolean closed = new AtomicBoolean();
-    final CopyOnWriteArrayList<SQSMessiProducer> producers = new CopyOnWriteArrayList<>();
-    final CopyOnWriteArrayList<SQSMessiQueuingConsumer> consumers = new CopyOnWriteArrayList<>();
-    final MessiShard theShard = new SQSMessiShard();
-
-    public SQSMessiTopic(SQSMessiClient messiClient, String name, SqsClient sqsClient, String queueNamePrefix, boolean autocreateQueue) {
-        this.messiClient = messiClient;
+    SQSMessiTopic(SQSMessiClient client, String name) {
+        this.client = client;
         this.name = name;
-        this.sqsClient = sqsClient;
-        this.queueNamePrefix = queueNamePrefix;
-        this.autocreateQueue = autocreateQueue;
     }
 
     @Override
@@ -40,119 +30,53 @@ public class SQSMessiTopic implements MessiTopic {
     }
 
     @Override
-    public MessiProducer producer() {
-        if (closed.get()) {
-            throw new MessiClosedException();
-        }
-        SQSMessiProducer producer = new SQSMessiProducer(sqsClient, queueNamePrefix, name, autocreateQueue);
+    public synchronized MessiProducer producer() {
+        requireOpen();
+        SQSMessiProducer producer = new SQSMessiProducer(client.sqs, client.queue(name), name, client.settings, producers::remove);
         producers.add(producer);
         return producer;
     }
 
     @Override
-    public MessiShard shardOf(String shardId) {
-        return theShard;
+    public synchronized SQSMessiShard shardOf(String shardId) {
+        requireOpen();
+        if (!SQSMessageCodec.SHARD.equals(shardId)) {
+            throw new IllegalArgumentException(String.format("Topic %s has no shard %s", name, shardId));
+        }
+        if (shard == null || shard.isClosed()) {
+            shard = new SQSMessiShard(this);
+        }
+        return shard;
     }
 
     @Override
     public MessiMetadataClient metadata() {
-        throw new UnsupportedOperationException();
+        throw new UnsupportedOperationException("SQS has no topic metadata");
     }
 
     @Override
     public SQSMessiClient client() {
-        return messiClient;
+        return client;
+    }
+
+    private void requireOpen() {
+        if (closed) {
+            throw new MessiClosedException("The handle of topic " + name + " is closed");
+        }
     }
 
     @Override
     public boolean isClosed() {
-        return closed.get();
+        return closed;
     }
 
     @Override
-    public void close() {
-        closed.set(true);
-        for (SQSMessiQueuingConsumer consumer : consumers) {
-            consumer.close();
+    public synchronized void close() {
+        closed = true;
+        if (shard != null) {
+            shard.close();
         }
-        consumers.clear();
-        for (SQSMessiProducer producer : producers) {
-            producer.close();
-        }
+        producers.forEach(SQSMessiProducer::close);
         producers.clear();
-    }
-
-    public class SQSMessiShard implements MessiShard {
-
-        @Override
-        public String id() {
-            return firstShard();
-        }
-
-        @Override
-        public boolean isClosed() {
-            return SQSMessiTopic.this.isClosed();
-        }
-
-        @Override
-        public boolean supportsQueuing() {
-            return true;
-        }
-
-        @Override
-        public MessiQueuingConsumer queuingConsumer() {
-            SQSMessiQueuingConsumer consumer = new SQSMessiQueuingConsumer(this, sqsClient, queueNamePrefix, name, autocreateQueue);
-            consumers.add(consumer);
-            return consumer;
-        }
-
-        @Override
-        public MessiCursor.Builder cursorOf() {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public MessiCursor cursorOfCheckpoint(String checkpoint) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public MessiCursor cursorAt(MessiMessage message) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public MessiCursor cursorAfter(MessiMessage message) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public MessiCursor cursorAtLastMessage() throws MessiClosedException {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public MessiCursor cursorAfterLastMessage() throws MessiClosedException {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public MessiCursor cursorHead() {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public MessiCursor cursorAtTrimHorizon() {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public SQSMessiTopic topic() {
-            return SQSMessiTopic.this;
-        }
-
-        @Override
-        public void close() {
-        }
     }
 }

@@ -2,19 +2,19 @@ package no.cantara.messi.sqs;
 
 import no.cantara.messi.api.MessiClient;
 import no.cantara.messi.tck.Capability;
-import no.cantara.messi.tck.MessiQueuingTck;
+import no.cantara.messi.tck.MessiClientTck;
 
 import java.util.Set;
 
-public class SqsSimulatorQueuingTest extends MessiQueuingTck {
+public class SQSClientTest extends MessiClientTck {
 
     @Override
     protected MessiClient createClient() {
-        return SqsSimulatorUnderTest.create();
+        return SQSUnderTest.create();
     }
 
     @Override
     protected Set<Capability> capabilities() {
-        return SqsSimulatorUnderTest.CAPABILITIES;
+        return SQSUnderTest.CAPABILITIES;
     }
 }
