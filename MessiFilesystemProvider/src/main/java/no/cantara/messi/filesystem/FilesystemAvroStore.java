@@ -1,5 +1,6 @@
 package no.cantara.messi.filesystem;
 
+import java.util.UUID;
 import no.cantara.messi.avro.AvroStore;
 
 import java.io.FileOutputStream;
@@ -145,7 +146,8 @@ public class FilesystemAvroStore implements AvroStore {
     }
 
     private static Path writeAside(Path folder, byte[] content) throws IOException {
-        Path temporary = Files.createTempFile(folder, ".", ".tmp");
+        // not createTempFile: its files are readable by their owner only, and readers may be other users
+        Path temporary = Files.createFile(folder.resolve("." + UUID.randomUUID() + ".tmp"));
         try (FileOutputStream out = new FileOutputStream(temporary.toFile())) {
             out.write(content);
             out.getFD().sync();

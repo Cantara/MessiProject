@@ -1,5 +1,9 @@
 package no.cantara.messi.avro;
 
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.CountDownLatch;
+import java.util.Set;
+import java.util.HashSet;
 import no.cantara.messi.api.MessiClient;
 import no.cantara.messi.api.MessiClosedException;
 import no.cantara.messi.api.MessiException;
@@ -38,6 +42,8 @@ public class AvroMessiClient implements MessiClient {
     private final Object uploads = new Object();
     private long generation; // guarded by uploads
     private volatile boolean closed;
+    private final Set<AvroMessiProducer> producing = new HashSet<>(); // not yet released; guarded by itself
+    private final CountDownLatch closeFinished = new CountDownLatch(1);
 
     private static final class WriterSlot {
         AvroShardWriter writer; // guarded by this
@@ -90,14 +96,25 @@ public class AvroMessiClient implements MessiClient {
     @Override
     public void close() {
         List<AvroMessiTopic> open;
+        boolean first;
         synchronized (this) {
-            if (closed) {
-                return;
-            }
+            first = !closed;
             closed = true;
             open = new ArrayList<>(topics.values());
             topics.clear();
         }
+        if (!first) {
+            awaitClosed();
+            return;
+        }
+        try {
+            closeAll(open);
+        } finally {
+            closeFinished.countDown();
+        }
+    }
+
+    private void closeAll(List<AvroMessiTopic> open) {
         RuntimeException problem = null;
         for (AvroMessiTopic topic : open) {
             try {
@@ -105,6 +122,11 @@ public class AvroMessiClient implements MessiClient {
             } catch (RuntimeException e) {
                 problem = collect(problem, e);
             }
+        }
+        try {
+            awaitReleased(); // of topics that were closed or replaced while their producers were closing
+        } catch (MessiException e) {
+            problem = collect(problem, e);
         }
         scheduler.shutdownNow();
         executor.shutdown();
@@ -116,6 +138,52 @@ public class AvroMessiClient implements MessiClient {
         }
         if (problem != null) {
             throw problem;
+        }
+    }
+
+    void opened(AvroMessiProducer producer) {
+        synchronized (producing) {
+            producing.add(producer);
+        }
+    }
+
+    void released(AvroMessiProducer producer) {
+        synchronized (producing) {
+            producing.remove(producer);
+            producing.notifyAll();
+        }
+    }
+
+    long closeWaitNanos() {
+        return TimeUnit.SECONDS.toNanos(2L * settings.closeTimeoutSeconds() + 5);
+    }
+
+    private void awaitReleased() {
+        long end = System.nanoTime() + closeWaitNanos();
+        synchronized (producing) {
+            while (!producing.isEmpty()) {
+                long left = end - System.nanoTime();
+                if (left <= 0) {
+                    throw new MessiException("Producers are still closing");
+                }
+                try {
+                    TimeUnit.NANOSECONDS.timedWait(producing, left);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new MessiException("Interrupted while producers closed", e);
+                }
+            }
+        }
+    }
+
+    private void awaitClosed() {
+        try {
+            if (!closeFinished.await(closeWaitNanos(), TimeUnit.NANOSECONDS)) {
+                throw new MessiException("The client is still closing");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new MessiException("Interrupted while the client closed", e);
         }
     }
 
