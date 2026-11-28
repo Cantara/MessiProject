@@ -47,9 +47,9 @@
         <module>MessiBOM</module>
         <module>MessiSDK</module>
         <module>MessiTCK</module>
+        <module>MessiAvro</module>
         <module>MessiFilesystemProvider</module>
-        <module>MessiS3Provider</module>
-        <module>MessiGCSProvider</module>
+        <!-- MessiS3Provider and MessiGCSProvider return when they have stores for messi-avro (phase 4). -->
         <module>MessiSQSProvider</module>
         <module>MessiKinesisProvider</module>
     </modules>
