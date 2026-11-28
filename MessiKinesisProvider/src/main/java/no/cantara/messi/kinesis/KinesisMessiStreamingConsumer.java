@@ -1,5 +1,7 @@
 package no.cantara.messi.kinesis;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import de.huxhorn.sulky.ulid.ULID;
 import no.cantara.messi.api.MessiClosedException;
 import no.cantara.messi.api.MessiException;
@@ -11,6 +13,8 @@ import no.cantara.messi.protos.MessiMessage;
 import no.cantara.messi.spi.MessiSerialExecutor;
 import software.amazon.awssdk.services.kinesis.model.Shard;
 
+import java.math.BigInteger;
+import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -18,7 +22,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 
 /**
@@ -27,6 +30,8 @@ import java.util.function.Consumer;
  * serves {@code receiveAsync}.
  */
 public class KinesisMessiStreamingConsumer implements MessiStreamingConsumer {
+
+    private static final Logger log = LoggerFactory.getLogger(KinesisMessiStreamingConsumer.class);
 
     /**
      * How far from the time of its ULID a ULID cursor looks for the message.
@@ -37,6 +42,7 @@ public class KinesisMessiStreamingConsumer implements MessiStreamingConsumer {
 
     private final KinesisMessiShard shard;
     private final KinesisStream stream;
+    private final KinesisSlice slice;
     private final Consumer<KinesisMessiStreamingConsumer> onClose;
     private final MessiSerialExecutor async;
     private final AtomicLong skipped = new AtomicLong();
@@ -51,6 +57,7 @@ public class KinesisMessiStreamingConsumer implements MessiStreamingConsumer {
                                   Consumer<KinesisMessiStreamingConsumer> onClose) {
         this.shard = shard;
         this.stream = stream;
+        this.slice = shard.slice();
         this.onClose = onClose;
         this.async = new MessiSerialExecutor("messi-kinesis-consumer-" + shard.topic().name() + "-" + shard.id());
         try {
@@ -61,27 +68,44 @@ public class KinesisMessiStreamingConsumer implements MessiStreamingConsumer {
         }
     }
 
-    private KinesisReader reader(Map<String, KinesisPosition> start, long notBefore) throws InterruptedException {
+    private KinesisShardGraph graph() {
+        return new KinesisShardGraph(stream.allShards(), slice);
+    }
+
+    private KinesisReader reader(KinesisShardGraph graph, Map<String, KinesisPosition> start, long notBefore)
+            throws InterruptedException {
         KinesisMessiClient client = shard.topic().client();
-        return new KinesisReader(client.kinesis, stream, client.settings.pollIntervalMillis(), skipped, start, notBefore);
+        return new KinesisReader(client.kinesis, stream, slice, client.settings.pollIntervalMillis(), skipped,
+                graph, start, notBefore);
+    }
+
+    /**
+     * From the oldest retained shards at the position.
+     */
+    private KinesisReader readerOfAll(KinesisPosition position, long notBefore) throws InterruptedException {
+        KinesisShardGraph graph = graph();
+        return reader(graph, graph.complete(Map.of(), position), notBefore);
     }
 
     private KinesisReader start(KinesisMessiCursor cursor) throws InterruptedException {
-        String lineage = shard.id();
         if (cursor.positions != null) {
-            return reader(checked(cursor.positions, cursor.ofMessage), 0);
+            return resume(cursor);
         }
         switch (cursor.type) {
             case OLDEST_RETAINED:
-                return reader(Map.of(lineage, KinesisPosition.OLDEST), 0);
-            case NOW:
-                return reader(openShards(lineage), 0);
+                return readerOfAll(KinesisPosition.OLDEST, 0);
+            case NOW: {
+                KinesisShardGraph graph = graph();
+                Map<String, KinesisPosition> open = new LinkedHashMap<>();
+                graph.openShards().forEach(shardId -> open.put(shardId, KinesisPosition.LATEST));
+                return reader(graph, open, 0);
+            }
             case AT_PROVIDER_TIME: {
                 long from = cursor.timestamp.toEpochMilli() + (cursor.inclusive ? 0 : 1);
-                return reader(Map.of(lineage, KinesisPosition.time(from)), from);
+                return readerOfAll(KinesisPosition.time(from), from);
             }
             case AT_PROVIDER_SEQUENCE:
-                return reader(Map.of(lineage, KinesisPosition.at(cursor.sequenceNumber, cursor.inclusive)), 0);
+                return atSequenceNumber(cursor.sequenceNumber, cursor.inclusive);
             case AT_ULID:
                 return atUlid(cursor.ulid, cursor.inclusive);
             case AT_EXTERNAL_ID:
@@ -92,133 +116,121 @@ public class KinesisMessiStreamingConsumer implements MessiStreamingConsumer {
     }
 
     /**
-     * The shards of the lineage that still take records.
+     * The positions of a checkpoint, or of the cursor of a message. A shard that is no longer retained is left out,
+     * and those that followed it are read from their start. The cursor of a message says nothing about the shards
+     * beside its own: they are read from the time the message arrived.
      */
-    private Map<String, KinesisPosition> openShards(String lineage) {
-        Map<String, Shard> shards = stream.allShards();
-        Map<String, KinesisPosition> open = new LinkedHashMap<>();
-        collectOpen(shards, lineage, open);
-        if (!shards.containsKey(lineage)) {
-            KinesisStream.childrenOf(shards, lineage).forEach(child -> collectOpen(shards, child, open));
-        }
-        return open;
+    private KinesisReader resume(KinesisMessiCursor cursor) throws InterruptedException {
+        KinesisShardGraph graph = graph();
+        Map<String, KinesisPosition> positions = new LinkedHashMap<>();
+        cursor.positions.forEach((shardId, position) -> {
+            if (graph.isRelevant(shardId)) {
+                positions.put(shardId, position);
+            } else if (graph.isRetained(shardId) || !graph.mayHaveExpired(shardId)) {
+                throw new MessiNotCompatibleCursorException(
+                        "Shard " + shardId + " of the cursor is not part of shard " + shard.id() + " of " + stream.name);
+            } else {
+                log.warn("Shard {} of {} has expired; continuing with the shards that followed it", shardId, stream.name);
+            }
+        });
+        KinesisPosition otherwise = cursor.messageTime > 0
+                ? KinesisPosition.time(cursor.messageTime)
+                : KinesisPosition.OLDEST;
+        return reader(graph, graph.complete(positions, otherwise), 0);
     }
 
-    private static void collectOpen(Map<String, Shard> shards, String shardId, Map<String, KinesisPosition> into) {
-        Shard found = shards.get(shardId);
-        if (found == null) {
-            return;
+    private KinesisReader atSequenceNumber(String sequenceNumber, boolean inclusive) throws InterruptedException {
+        KinesisShardGraph graph = graph();
+        List<String> shards;
+        try {
+            shards = graph.shardsOfSequenceNumber(new BigInteger(sequenceNumber));
+        } catch (NumberFormatException e) {
+            throw new MessiNotCompatibleCursorException("Not a Kinesis sequence number: " + sequenceNumber, e);
         }
-        if (KinesisStream.isOpen(found)) {
-            into.put(shardId, KinesisPosition.LATEST);
-        } else {
-            KinesisStream.childrenOf(shards, shardId).forEach(child -> collectOpen(shards, child, into));
+        if (shards.size() != 1) {
+            throw new MessiNotCompatibleCursorException("The sequence number " + sequenceNumber + " could be of "
+                    + shards.size() + " Kinesis shards of " + stream.name + "; use the cursor of a message instead");
         }
+        return reader(graph, graph.complete(Map.of(shards.get(0), KinesisPosition.at(sequenceNumber, inclusive)),
+                KinesisPosition.OLDEST), 0);
     }
 
     /**
-     * Refuse positions of other lineages. The cursor of a message in a shard that came from a split says nothing about
-     * the other new shards: they are read from their start, so that nothing is lost. The position of a consumer says
-     * everything.
+     * Starts at the earliest record with the ULID; if there is none, at the earliest with a later one.
      */
-    private Map<String, KinesisPosition> checked(Map<String, KinesisPosition> positions, boolean ofMessage) {
-        Map<String, Shard> shards = stream.allShards();
-        String lineage = shard.id();
-        for (String shardId : positions.keySet()) {
-            if (shards.containsKey(shardId) && shards.containsKey(lineage) && !isInLineage(shards, shardId, lineage)) {
-                throw new MessiNotCompatibleCursorException(
-                        "Shard " + shardId + " of the cursor is not part of shard " + lineage);
-            }
-        }
-        if (!ofMessage) {
-            return positions;
-        }
-        String node = positions.keySet().iterator().next();
-        Map<String, KinesisPosition> frontier = new LinkedHashMap<>(positions);
-        while (!node.equals(lineage) && shards.containsKey(node) && shards.containsKey(lineage)) {
-            String parent = shards.get(node).parentShardId();
-            for (String sibling : KinesisStream.childrenOf(shards, parent)) {
-                if (!sibling.equals(node)) {
-                    frontier.put(sibling, KinesisPosition.OLDEST);
-                }
-            }
-            node = parent;
-        }
-        return frontier;
-    }
-
-    private static boolean isInLineage(Map<String, Shard> shards, String shardId, String lineage) {
-        String node = shardId;
-        while (node != null) {
-            if (node.equals(lineage)) {
-                return true;
-            }
-            Shard found = shards.get(node);
-            node = found == null ? null : found.parentShardId();
-        }
-        return false;
-    }
-
     private KinesisReader atUlid(ULID.Value ulid, boolean inclusive) throws InterruptedException {
         long from = Math.max(1, ulid.timestamp() - ULID_SEARCH_MILLIS);
-        KinesisReader scan = reader(Map.of(shard.id(), KinesisPosition.time(from)), 0);
-        long until = ulid.timestamp() + ULID_SEARCH_MILLIS;
-        Map<String, KinesisPosition> firstLater = null;
-        Map<String, KinesisPosition> found = null;
+        long until = ulid.timestamp() + ULID_SEARCH_MILLIS + ARRIVAL_LAG_MILLIS;
+        KinesisReader scan = readerOfAll(KinesisPosition.time(from), 0);
+        KinesisReader.Fetched exact = null;
+        KinesisReader.Fetched later = null;
         KinesisReader.Fetched fetched;
-        while (found == null && (fetched = next(scan, until)) != null) {
+        while ((fetched = next(scan)) != null) {
+            if (exact != null && fetched.arrival() > exact.arrival()
+                    || later != null && fetched.arrival() > until) {
+                scan.drop(fetched.shardId()); // nothing better follows in this shard
+                continue;
+            }
             int comparison = MessiULIDUtils.toUlid(fetched.message().getUlid()).compareTo(ulid);
             if (comparison == 0) {
-                found = positionsWith(scan, fetched, inclusive);
-            } else if (comparison > 0 && firstLater == null) {
-                firstLater = positionsWith(scan, fetched, true);
+                exact = earlier(exact, fetched);
+            } else if (comparison > 0) {
+                later = earlier(later, fetched);
             }
         }
-        if (found != null) {
-            return reader(found, 0);
+        if (exact != null) {
+            return at(exact, inclusive);
         }
-        if (firstLater != null) {
-            return reader(firstLater, 0);
+        if (later != null) {
+            return at(later, true);
         }
         fromUlid = ulid; // nothing that late yet
-        return reader(scan.positions(), 0);
+        return reader(graph(), scan.positions(), 0);
     }
 
     private KinesisReader atExternalId(KinesisMessiCursor cursor) throws InterruptedException {
         long from = cursor.externalIdTimestamp.minus(cursor.externalIdTimestampTolerance).toEpochMilli();
         long to = cursor.externalIdTimestamp.plus(cursor.externalIdTimestampTolerance).toEpochMilli();
-        KinesisReader scan = reader(Map.of(shard.id(), KinesisPosition.time(Math.max(1, from))), 0);
-        BiPredicate<MessiMessage, Long> matches = (message, timestamp) ->
-                timestamp >= from && timestamp <= to && cursor.externalId.equals(message.getExternalId());
-        while (true) {
-            KinesisReader.Fetched fetched = next(scan, to);
-            if (fetched == null) {
-                throw new MessiNoSuchExternalIdException("externalId not found: " + cursor.externalId);
+        KinesisReader scan = readerOfAll(KinesisPosition.time(Math.max(1, from)), 0);
+        KinesisReader.Fetched found = null;
+        KinesisReader.Fetched fetched;
+        while ((fetched = next(scan)) != null) {
+            if (fetched.arrival() > to + ARRIVAL_LAG_MILLIS || found != null && fetched.arrival() > found.arrival()) {
+                scan.drop(fetched.shardId());
+                continue;
             }
-            if (matches.test(fetched.message(), MessiULIDUtils.toUlid(fetched.message().getUlid()).timestamp())) {
-                return reader(positionsWith(scan, fetched, cursor.inclusive), 0);
+            long timestamp = MessiULIDUtils.toUlid(fetched.message().getUlid()).timestamp();
+            if (timestamp >= from && timestamp <= to && cursor.externalId.equals(fetched.message().getExternalId())) {
+                found = earlier(found, fetched);
             }
         }
+        if (found == null) {
+            throw new MessiNoSuchExternalIdException("externalId not found: " + cursor.externalId);
+        }
+        return at(found, cursor.inclusive);
+    }
+
+    private static KinesisReader.Fetched earlier(KinesisReader.Fetched best, KinesisReader.Fetched candidate) {
+        return best == null || candidate.arrival() < best.arrival() ? candidate : best;
     }
 
     /**
-     * The positions of a search that stopped at a record, moved to just before or after it.
+     * At a record that a search found.
      */
-    private static Map<String, KinesisPosition> positionsWith(KinesisReader scan, KinesisReader.Fetched fetched,
-                                                              boolean inclusive) {
-        Map<String, KinesisPosition> positions = scan.positions();
-        positions.put(fetched.shardId(), KinesisPosition.at(fetched.sequenceNumber(), inclusive));
-        return positions;
+    private KinesisReader at(KinesisReader.Fetched found, boolean inclusive) throws InterruptedException {
+        KinesisShardGraph graph = graph();
+        return reader(graph, graph.complete(Map.of(found.shardId(), KinesisPosition.at(found.sequenceNumber(), inclusive)),
+                KinesisPosition.time(found.arrival())), 0);
     }
 
     /**
-     * @return the next record of a search, or null when the stream or the time window has been read to its end
+     * @return the next record of a search, or null when all there is has been read
      */
-    private static KinesisReader.Fetched next(KinesisReader scan, long until) throws InterruptedException {
+    private static KinesisReader.Fetched next(KinesisReader scan) throws InterruptedException {
         while (true) {
             KinesisReader.Fetched fetched = scan.take();
             if (fetched != null) {
-                return fetched.arrival() > until + ARRIVAL_LAG_MILLIS ? null : fetched;
+                return fetched;
             }
             if (scan.isCaughtUp()) {
                 return null;
@@ -327,7 +339,7 @@ public class KinesisMessiStreamingConsumer implements MessiStreamingConsumer {
         lock.lock();
         try {
             requireOpen();
-            reader = reader(Map.of(shard.id(), KinesisPosition.time(Math.max(0, timestamp))), Math.max(0, timestamp));
+            reader = readerOfAll(KinesisPosition.time(Math.max(0, timestamp)), Math.max(0, timestamp));
             fromUlid = null;
             lastTaken = null;
             changed.signalAll();

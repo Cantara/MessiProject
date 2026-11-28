@@ -1,5 +1,12 @@
 package no.cantara.messi.kinesis;
 
+import software.amazon.awssdk.services.kinesis.model.Tag;
+import software.amazon.awssdk.services.kinesis.model.ProvisionedThroughputExceededException;
+import software.amazon.awssdk.services.kinesis.model.LimitExceededException;
+import software.amazon.awssdk.core.exception.SdkClientException;
+import software.amazon.awssdk.core.exception.AbortedException;
+import software.amazon.awssdk.awscore.exception.AwsServiceException;
+import java.util.function.Supplier;
 import no.cantara.messi.api.MessiException;
 import no.cantara.messi.api.MessiULIDUtils;
 import no.cantara.messi.spi.MessiUlidSequence;
@@ -15,7 +22,6 @@ import software.amazon.awssdk.services.kinesis.model.ResourceNotFoundException;
 import software.amazon.awssdk.services.kinesis.model.Shard;
 import software.amazon.awssdk.services.kinesis.model.StreamStatus;
 
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -24,18 +30,18 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Pattern;
 
 /**
- * The stream of one topic.
- * <p>
- * Kinesis shards come and go when a stream is resharded. A shard of Messi is a lineage: it is named after the oldest
- * shard that is still retained, and takes in the shards that this one was split into, and so on. After a merge the new
- * shard belongs to the lineage of its first parent only.
+ * The stream of one topic, and how many Messi shards it has. The number is kept with the stream, in the tag
+ * {@value #SHARDS_TAG}, so that every client agrees on it; a stream without the tag has one.
  */
 final class KinesisStream {
 
     private static final Logger log = LoggerFactory.getLogger(KinesisStream.class);
 
+    static final String SHARDS_TAG = "messi.shards";
+
     private static final Pattern STREAM_NAME = Pattern.compile("[A-Za-z0-9_.-]{1,128}");
-    private static final Pattern SHARD_ID = Pattern.compile("shardId-(\\d{12})");
+    private static final int ATTEMPTS = 6;
+    private static final long FIRST_PAUSE_MILLIS = 100;
 
     private final KinesisClient kinesis;
     private final KinesisMessiSettings settings;
@@ -43,6 +49,7 @@ final class KinesisStream {
     final MessiUlidSequence ulids;
     final ReentrantLock publishLock = new ReentrantLock(); // so that the order of ULIDs is the order of the stream
     private volatile boolean ready;
+    private int shardCount; // set before ready
 
     KinesisStream(KinesisClient kinesis, KinesisMessiSettings settings, String topic) {
         this.kinesis = kinesis;
@@ -62,13 +69,16 @@ final class KinesisStream {
             return;
         }
         try {
+            boolean created = false;
             if (status() == null) {
                 if (!settings.autocreate()) {
                     throw new MessiException("There is no Kinesis stream " + name);
                 }
                 log.info("Creating the Kinesis stream {}", name);
                 try {
-                    kinesis.createStream(request -> request.streamName(name).shardCount(settings.shardCount()));
+                    kinesis.createStream(request -> request.streamName(name).shardCount(settings.shardCount())
+                            .tags(Map.of(SHARDS_TAG, Integer.toString(settings.shardCount()))));
+                    created = true;
                 } catch (ResourceInUseException e) {
                     log.debug("Someone else created the stream {}", name);
                 }
@@ -81,6 +91,11 @@ final class KinesisStream {
                 }
                 Thread.sleep(200);
             }
+            if (created) { // again, for services that do not take tags when a stream is created
+                kinesis.addTagsToStream(request -> request.streamName(name)
+                        .tags(Map.of(SHARDS_TAG, Integer.toString(settings.shardCount()))));
+            }
+            shardCount = storedShardCount();
             ready = true;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -99,10 +114,78 @@ final class KinesisStream {
         }
     }
 
+    private int storedShardCount() {
+        String tagged = kinesis.listTagsForStream(request -> request.streamName(name).limit(50)).tags().stream()
+                .filter(tag -> SHARDS_TAG.equals(tag.key()))
+                .map(Tag::value)
+                .findFirst()
+                .orElse("1");
+        if (!tagged.matches("[1-9][0-9]{0,3}")) {
+            throw new MessiException("The tag " + SHARDS_TAG + " of the stream " + name + " is not a number of shards: " + tagged);
+        }
+        return Integer.parseInt(tagged);
+    }
+
+    /**
+     * How many Messi shards the topic has.
+     */
+    synchronized int shardCount() {
+        ready();
+        return shardCount;
+    }
+
+    /**
+     * The Messi shard with the id, or null if the topic has none with it.
+     */
+    KinesisSlice sliceOf(String shardId) {
+        int count = shardCount();
+        if (!shardId.matches("0|[1-9][0-9]{0,3}") || Integer.parseInt(shardId) >= count) {
+            return null;
+        }
+        return new KinesisSlice(Integer.parseInt(shardId), count);
+    }
+
+    /**
+     * Make a request, again after a pause if Kinesis is busy or cannot be reached.
+     */
+    static <T> T retrying(Supplier<T> request) throws InterruptedException {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return request.get();
+            } catch (AbortedException e) {
+                Thread.interrupted();
+                throw new InterruptedException("Interrupted while asking Kinesis");
+            } catch (SdkException e) {
+                if (attempt >= ATTEMPTS || !isPassing(e)) {
+                    throw e;
+                }
+                log.debug("Asking Kinesis again: {}", e.getMessage());
+                Thread.sleep(FIRST_PAUSE_MILLIS << (attempt - 1));
+            }
+        }
+    }
+
+    private static boolean isPassing(SdkException e) {
+        if (e instanceof AwsServiceException service) {
+            return service.isThrottlingException() || service.statusCode() >= 500
+                    || e instanceof LimitExceededException || e instanceof ProvisionedThroughputExceededException;
+        }
+        return e instanceof SdkClientException; // the network
+    }
+
     /**
      * Every retained shard of the stream, open and closed, by id.
      */
     Map<String, Shard> allShards() {
+        try {
+            return allShardsInterruptibly();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new MessiException("Interrupted while listing the shards of " + name, e);
+        }
+    }
+
+    Map<String, Shard> allShardsInterruptibly() throws InterruptedException {
         ready();
         Map<String, Shard> shards = new LinkedHashMap<>();
         String nextToken = null;
@@ -114,7 +197,8 @@ final class KinesisStream {
                 } else {
                     request.nextToken(nextToken);
                 }
-                ListShardsResponse response = kinesis.listShards(request.build());
+                ListShardsRequest page = request.build();
+                ListShardsResponse response = retrying(() -> kinesis.listShards(page));
                 response.shards().forEach(shard -> shards.put(shard.shardId(), shard));
                 nextToken = response.nextToken();
             } while (nextToken != null);
@@ -124,46 +208,4 @@ final class KinesisStream {
         return shards;
     }
 
-    /**
-     * The shards of Messi: those whose parent is no longer retained, or never was.
-     */
-    List<String> lineages() {
-        Map<String, Shard> shards = allShards();
-        return shards.values().stream()
-                .filter(shard -> shard.parentShardId() == null || !shards.containsKey(shard.parentShardId()))
-                .map(Shard::shardId)
-                .sorted()
-                .toList();
-    }
-
-    /**
-     * A lineage stays usable after the shard it is named after has expired.
-     */
-    boolean hasExisted(String shardId) {
-        java.util.regex.Matcher matcher = SHARD_ID.matcher(shardId);
-        if (!matcher.matches()) {
-            return false;
-        }
-        long index = Long.parseLong(matcher.group(1));
-        return allShards().keySet().stream()
-                .map(SHARD_ID::matcher)
-                .anyMatch(other -> other.matches() && Long.parseLong(other.group(1)) >= index);
-    }
-
-    /**
-     * The shards that carry on after the given one, in its lineage.
-     */
-    static List<String> childrenOf(Map<String, Shard> shards, String shardId) {
-        List<String> children = new ArrayList<>();
-        shards.values().forEach(shard -> {
-            if (shardId.equals(shard.parentShardId())) {
-                children.add(shard.shardId());
-            }
-        });
-        return children;
-    }
-
-    static boolean isOpen(Shard shard) {
-        return shard.sequenceNumberRange().endingSequenceNumber() == null;
-    }
 }

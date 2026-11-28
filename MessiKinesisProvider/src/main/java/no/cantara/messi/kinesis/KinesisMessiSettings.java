@@ -6,7 +6,7 @@ import no.cantara.messi.api.MessiULIDUtils;
 /**
  * @param streamPrefix          {@code stream.prefix}: the stream of a topic is the prefix followed by the topic name
  * @param autocreate            {@code stream.autocreate}: create a stream that is missing
- * @param shardCount            {@code stream.shardcount}, of a stream that is created
+ * @param shardCount            {@code stream.shardcount}: Messi shards, and Kinesis shards, of a stream that is created
  * @param pollIntervalMillis    {@code poll-interval}: how long a consumer that has read everything waits before it
  *                              asks again
  * @param batchSameKey          {@code publish.order}: {@code strict} (false) never sends two messages of one partition
@@ -26,7 +26,7 @@ public record KinesisMessiSettings(String streamPrefix,
                                    long futureToleranceMillis) {
 
     public KinesisMessiSettings {
-        require(shardCount >= 1, "stream.shardcount must be at least 1");
+        require(shardCount >= 1 && shardCount <= 1024, "stream.shardcount must be 1 to 1024");
         require(pollIntervalMillis >= 1, "poll-interval must be at least 1");
         require(publishAttempts >= 1, "publish.attempts must be at least 1");
         require(publishBackoffMillis >= 0, "publish.backoff.ms must not be negative");
