@@ -21,6 +21,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.concurrent.ScheduledFuture;
@@ -56,6 +57,29 @@ final class AvroShardWriter {
     private static final String INVALID_SUFFIX = ".invalid";
     private static final String RESEAL_SUFFIX = ".reseal.tmp";
     private static final String LOCK_FILE = ".lock";
+
+    /**
+     * Where the writer of a shard keeps its windows.
+     */
+    static Path folderOf(AvroSettings settings, String topic, String shardId) {
+        return settings.localTempFolder().resolve(AvroLayout.topicFolder(topic)).resolve("shards").resolve(shardId);
+    }
+
+    /**
+     * Whether an earlier writer left something in the shard's folder.
+     */
+    static boolean hasLeftovers(AvroSettings settings, String topic, String shardId) {
+        Path folder = folderOf(settings, topic, shardId);
+        if (!Files.isDirectory(folder)) {
+            return false;
+        }
+        try (Stream<Path> files = Files.list(folder)) {
+            return files.map(file -> file.getFileName().toString())
+                    .anyMatch(name -> name.endsWith(OPEN_SUFFIX) || name.endsWith(SEALED_SUFFIX));
+        } catch (IOException e) {
+            throw new MessiException("Cannot read the buffer folder " + folder, e);
+        }
+    }
 
     private final AvroMessiClient client;
     private final AvroShardLog log;
@@ -122,8 +146,7 @@ final class AvroShardWriter {
      * Take the shard's folder and recover what a crash left in it.
      */
     static AvroShardWriter start(AvroMessiClient client, String topic, String shardId) {
-        Path folder = client.settings().localTempFolder()
-                .resolve(AvroLayout.topicFolder(topic)).resolve("shards").resolve(shardId);
+        Path folder = folderOf(client.settings(), topic, shardId);
         FileChannel channel;
         try {
             Files.createDirectories(folder);
@@ -179,8 +202,10 @@ final class AvroShardWriter {
 
     /**
      * Append the messages of one call to the open window. When this returns they are in the window's file.
+     *
+     * @return the messages as stored
      */
-    void publish(MessiMessage[] messages) {
+    List<MessiMessage> publish(MessiMessage[] messages) {
         appendLock.lock();
         try {
             if (closed) {
@@ -198,8 +223,9 @@ final class AvroShardWriter {
                 openWindow();
             }
             Window window = current;
+            List<MessiMessage> appended;
             try {
-                append(window, messages);
+                appended = append(window, messages);
             } catch (IOException | RuntimeException e) {
                 window.torn = true;
                 throw report(fail(new MessiException("Writing the window of topic " + topic + " failed", e)));
@@ -212,18 +238,21 @@ final class AvroShardWriter {
                 // the call is in the file: a failure from here on is reported by the next call
                 sealOrFail();
             }
+            return appended;
         } finally {
             appendLock.unlock();
         }
     }
 
-    private void append(Window window, MessiMessage[] messages) throws IOException {
+    private List<MessiMessage> append(Window window, MessiMessage[] messages) throws IOException {
         long now = System.currentTimeMillis();
+        List<MessiMessage> appended = new ArrayList<>(messages.length);
         for (MessiMessage message : messages) {
             MessiMessage stored = MessiMessages.stored(message, ulids.assign(message), client.technology(), shardId,
                     Long.toString(window.collector.nextSequence()), now);
             window.writer.append(AvroMessageSchema.toRecord(stored));
             window.collector.add(stored);
+            appended.add(stored);
         }
         window.lastBlock = window.blockStart;
         window.blockStart = window.writer.sync(); // writes the block; the position is the file's length
@@ -231,6 +260,7 @@ final class AvroShardWriter {
             window.out.getFD().sync();
             window.forcedThrough = window.blockStart;
         }
+        return appended;
     }
 
     private void openWindow() {

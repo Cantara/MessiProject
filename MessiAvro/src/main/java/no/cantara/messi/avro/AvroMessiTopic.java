@@ -4,21 +4,22 @@ import no.cantara.messi.api.MessiClosedException;
 import no.cantara.messi.api.MessiTopic;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.stream.IntStream;
 
 /**
- * A handle on a topic of the Avro engine. A topic has one shard, {@code 0}.
+ * A handle on a topic of the Avro engine. Its shards are {@code 0} to one less than its shard count.
  */
 public class AvroMessiTopic implements MessiTopic {
-
-    static final String ONLY_SHARD = "0";
 
     private final AvroMessiClient client;
     private final String name;
     private final Set<AvroMessiProducer> producers = new HashSet<>(); // guarded by this
-    private AvroMessiShard shard; // guarded by this
+    private final Map<String, AvroMessiShard> shards = new HashMap<>(); // guarded by this
     private volatile boolean closed;
 
     AvroMessiTopic(AvroMessiClient client, String name) {
@@ -34,7 +35,7 @@ public class AvroMessiTopic implements MessiTopic {
     @Override
     public synchronized AvroMessiProducer producer() {
         requireOpen();
-        AvroMessiProducer producer = new AvroMessiProducer(this, client.acquireWriter(name, ONLY_SHARD));
+        AvroMessiProducer producer = new AvroMessiProducer(this, client.createTopic(name));
         producers.add(producer);
         return producer;
     }
@@ -45,17 +46,21 @@ public class AvroMessiTopic implements MessiTopic {
 
     @Override
     public List<String> shards() {
-        return List.of(ONLY_SHARD);
+        requireOpen();
+        return IntStream.range(0, client.shardCount(name)).mapToObj(Integer::toString).toList();
     }
 
     @Override
     public synchronized AvroMessiShard shardOf(String shardId) {
         requireOpen();
-        if (!ONLY_SHARD.equals(shardId)) {
-            throw new IllegalArgumentException(String.format("Topic %s has no shard %s", name, shardId));
-        }
+        AvroMessiShard shard = shards.get(shardId);
         if (shard == null || shard.isClosed()) {
+            // every topic has shard 0, so that one needs no look at the store
+            if (!"0".equals(shardId) && !shards().contains(shardId)) {
+                throw new IllegalArgumentException(String.format("Topic %s has no shard %s", name, shardId));
+            }
             shard = new AvroMessiShard(this, shardId);
+            shards.put(shardId, shard);
         }
         return shard;
     }
@@ -79,14 +84,14 @@ public class AvroMessiTopic implements MessiTopic {
     @Override
     public void close() {
         List<AvroMessiProducer> open;
-        AvroMessiShard openShard;
+        List<AvroMessiShard> openShards;
         synchronized (this) {
             if (closed) {
                 return;
             }
             closed = true;
             open = new ArrayList<>(producers);
-            openShard = shard;
+            openShards = new ArrayList<>(shards.values());
         }
         RuntimeException problem = null;
         for (AvroMessiProducer producer : open) {
@@ -96,9 +101,7 @@ public class AvroMessiTopic implements MessiTopic {
                 problem = AvroMessiClient.collect(problem, e);
             }
         }
-        if (openShard != null) {
-            openShard.close();
-        }
+        openShards.forEach(AvroMessiShard::close);
         if (problem != null) {
             throw problem;
         }

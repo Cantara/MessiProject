@@ -39,9 +39,14 @@ class MemoryAvroStore implements AvroStore {
 
     @Override
     public boolean createIfAbsent(String key, byte[] content) throws IOException {
-        run(beforeCreate, key);
+        boolean segment = key.contains("/segments/"); // the faults are about segments, not the shard count
+        if (segment) {
+            run(beforeCreate, key);
+        }
         byte[] present = objects.putIfAbsent(key, content.clone());
-        run(afterCreate, key);
+        if (segment) {
+            run(afterCreate, key);
+        }
         return present == null || Arrays.equals(present, content);
     }
 

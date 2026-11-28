@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
@@ -143,6 +144,22 @@ public abstract class MessiShardTck extends AbstractMessiTck {
                     "a message without a key goes to the first shard");
         }
         assertEquals(total, 21);
+    }
+
+    @Test
+    @Requires({Capability.MULTI_SHARD, Capability.STREAMING, Capability.RETAINS})
+    public void thatACheckpointStaysOnItsShard() throws Exception {
+        List<String> shards = topic.shards();
+        MessiShard first = topic.shardOf(shards.get(0));
+        MessiShard second = topic.shardOf(shards.get(1));
+        publish(message("no key"));
+        String checkpoint;
+        try (MessiStreamingConsumer consumer = first.streamingConsumer(first.cursorAtTrimHorizon())) {
+            assertNotNull(consumer.receive((int) patience().toMillis(), TimeUnit.MILLISECONDS));
+            checkpoint = consumer.currentPosition().checkpoint();
+        }
+        assertThrows(MessiNotCompatibleCursorException.class,
+                () -> second.streamingConsumer(second.cursorOfCheckpoint(checkpoint)));
     }
 
     @Test

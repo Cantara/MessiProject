@@ -22,6 +22,8 @@ import java.util.Objects;
  * @param uploadAttempts        how often an upload is tried before the writer fails
  * @param codec                 the Avro codec of new segments: {@code null}, {@code deflate}, or another codec Avro
  *                              knows and whose library is present
+ * @param shardCount            the number of shards of a topic that this client creates; a topic keeps the number it
+ *                              was created with
  */
 public record AvroSettings(Path localTempFolder,
                            long maxSeconds,
@@ -32,7 +34,10 @@ public record AvroSettings(Path localTempFolder,
                            long pollIntervalMillis,
                            long futureToleranceMillis,
                            int uploadAttempts,
-                           String codec) {
+                           String codec,
+                           int shardCount) {
+
+    static final int MAX_SHARDS = 1024;
 
     public AvroSettings {
         Objects.requireNonNull(localTempFolder, "local-temp-folder");
@@ -44,6 +49,10 @@ public record AvroSettings(Path localTempFolder,
         atLeast("poll-interval.ms", pollIntervalMillis, 1);
         atLeast("ulid.future.tolerance.ms", futureToleranceMillis, 0);
         atLeast("avro-file.upload.attempts", uploadAttempts, 1);
+        atLeast("shard.count", shardCount, 1);
+        if (shardCount > MAX_SHARDS) {
+            throw new IllegalArgumentException("shard.count must be at most " + MAX_SHARDS + ": " + shardCount);
+        }
         codec = codec == null || codec.isBlank() ? "null" : codec.trim();
         try {
             CodecFactory.fromString(codec); // refuse an unknown codec at start, not at the first publish
@@ -66,7 +75,8 @@ public record AvroSettings(Path localTempFolder,
                 longOf(properties, "poll-interval.ms", 1000),
                 longOf(properties, "ulid.future.tolerance.ms", MessiULIDUtils.DEFAULT_FUTURE_TOLERANCE_MILLIS),
                 Math.toIntExact(longOf(properties, "avro-file.upload.attempts", 3)),
-                properties.get("avro-file.codec"));
+                properties.get("avro-file.codec"),
+                Math.toIntExact(longOf(properties, "shard.count", 1)));
     }
 
     private static long longOf(ApplicationProperties properties, String key, long defaultValue) {

@@ -4,6 +4,8 @@ import no.cantara.messi.api.MessiClient;
 import no.cantara.messi.api.MessiClosedException;
 import no.cantara.messi.api.MessiException;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -33,6 +35,7 @@ public class AvroMessiClient implements MessiClient {
     private final Map<String, AvroMessiTopic> topics = new HashMap<>(); // guarded by this
     private final Map<String, AvroShardLog> logs = new ConcurrentHashMap<>();
     private final Map<String, WriterSlot> writers = new ConcurrentHashMap<>();
+    private final Map<String, Integer> shardCounts = new ConcurrentHashMap<>(); // as stored, so never changing
     private final ScheduledThreadPoolExecutor scheduler;
     private final ExecutorService executor;
     private final Object uploads = new Object();
@@ -153,6 +156,73 @@ public class AvroMessiClient implements MessiClient {
 
     ExecutorService executor() {
         return executor;
+    }
+
+    /**
+     * The number of shards, for reading: what the topic was created with, or what this client would create it with.
+     * Nothing is written.
+     */
+    int shardCount(String topic) {
+        Integer known = shardCounts.get(topic);
+        if (known != null) {
+            return known;
+        }
+        try {
+            Integer stored = storedShardCount(topic);
+            if (stored == null) {
+                if (!store.exists(AvroLayout.segmentKey(topic, "0", 0))) {
+                    return settings.shardCount(); // not created yet
+                }
+                // a writer stores the count before its first segment, so look again before calling it a 1.0 topic
+                stored = storedShardCount(topic);
+                if (stored == null) {
+                    return 1;
+                }
+            }
+            shardCounts.put(topic, stored);
+            return stored;
+        } catch (IOException e) {
+            throw new MessiException("Reading the shard count of topic " + topic + " failed", e);
+        }
+    }
+
+    /**
+     * The number of shards, for writing: stored first if the topic has none.
+     */
+    int createTopic(String topic) {
+        Integer known = shardCounts.get(topic);
+        if (known != null) {
+            return known;
+        }
+        try {
+            Integer stored = storedShardCount(topic);
+            if (stored == null) {
+                // a topic with data and no count is one of 1.0, with one shard
+                int count = store.exists(AvroLayout.segmentKey(topic, "0", 0)) ? 1 : settings.shardCount();
+                boolean created = store.createIfAbsent(AvroLayout.shardCountKey(topic),
+                        Integer.toString(count).getBytes(StandardCharsets.US_ASCII));
+                stored = created ? Integer.valueOf(count) : storedShardCount(topic);
+                if (stored == null) {
+                    throw new MessiException("The shard count of topic " + topic + " could not be stored");
+                }
+            }
+            shardCounts.put(topic, stored);
+            return stored;
+        } catch (IOException e) {
+            throw new MessiException("Creating topic " + topic + " failed", e);
+        }
+    }
+
+    private Integer storedShardCount(String topic) throws IOException {
+        byte[] content = store.get(AvroLayout.shardCountKey(topic));
+        if (content == null) {
+            return null;
+        }
+        String text = new String(content, StandardCharsets.US_ASCII);
+        if (!text.matches("[1-9][0-9]{0,3}")) {
+            throw new MessiException("The shard count of topic " + topic + " is damaged: " + text);
+        }
+        return Integer.valueOf(text);
     }
 
     AvroShardLog logOf(String topic, String shardId) {

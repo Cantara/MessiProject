@@ -14,8 +14,8 @@ import java.time.Instant;
 import java.util.Objects;
 
 /**
- * A cursor of the Avro engine. Its checkpoint is a JSON object with the ULID, the sequence number or both, and
- * whether the message at that position is read.
+ * A cursor of the Avro engine. Its checkpoint is a JSON object with the ULID, the sequence number or both, whether
+ * the message at that position is read, and the shard if it is not {@code 0}.
  */
 public class AvroMessiCursor implements MessiCursor {
 
@@ -56,6 +56,9 @@ public class AvroMessiCursor implements MessiCursor {
             node.put("sequenceNumber", sequenceNumber);
         }
         node.put("inclusive", inclusive);
+        if (shardId != null && !shardId.equals("0")) {
+            node.put("shard", shardId); // left out for shard 0, as in 1.0
+        }
         return node.toString();
     }
 
@@ -177,6 +180,7 @@ public class AvroMessiCursor implements MessiCursor {
                 if (node.has("ulid")) {
                     ulid(ULID.parseULID(node.get("ulid").asText()));
                 }
+                shardId(node.path("shard").asText("0")); // a consumer of another shard refuses the cursor
                 return inclusive(node.get("inclusive").booleanValue());
             } catch (JsonProcessingException e) {
                 throw new IllegalArgumentException("checkpoint is not valid: " + checkpoint, e);
