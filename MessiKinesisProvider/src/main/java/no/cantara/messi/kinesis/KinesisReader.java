@@ -1,5 +1,6 @@
 package no.cantara.messi.kinesis;
 
+import software.amazon.awssdk.services.kinesis.model.ResourceNotFoundException;
 import com.google.protobuf.InvalidProtocolBufferException;
 import no.cantara.messi.api.MessiException;
 import no.cantara.messi.api.MessiNotCompatibleCursorException;
@@ -30,13 +31,15 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Reads the Kinesis shards of one lineage, when asked to. It keeps two positions: how far it has fetched, to continue
- * from, and how far records have been taken from it, which is what a checkpoint holds. Not thread-safe.
+ * Reads the Kinesis shards of one Messi shard, when asked to, each after those it came from. It keeps two positions:
+ * how far it has fetched, to continue from, and how far records have been taken from it, which is what a checkpoint
+ * holds. Records of other Messi shards, found where Kinesis shards have been merged, are passed over. Not thread-safe.
  * <p>
  * A record that is not a Messi message is skipped, logged and counted.
  */
@@ -48,6 +51,7 @@ final class KinesisReader {
     private static final int RECORDS_PER_REQUEST = 1_000;
     private static final long BUSY_PAUSE_NANOS = TimeUnit.MILLISECONDS.toNanos(200); // Kinesis allows 5 reads a second
     private static final long MAX_BACKOFF_NANOS = TimeUnit.SECONDS.toNanos(5);
+    private static final long CLOCK_SKEW_MILLIS = TimeUnit.MINUTES.toMillis(5);
 
     /**
      * A record that was fetched and not yet taken.
@@ -59,15 +63,20 @@ final class KinesisReader {
         final String shardId;
         KinesisPosition resume; // where a new iterator starts
         final long notBefore; // records that arrived earlier are skipped; inherited by the children
+        final Set<String> ancestors; // not read while one of these is
         String iterator;
         long nextRequest = System.nanoTime();
         int failures;
         boolean caughtUp;
+        final boolean open; // when the reader was made
+        boolean reachedTip; // of an open shard: all it held at some moment has been fetched
 
-        private ShardReader(String shardId, KinesisPosition resume, long notBefore) {
+        private ShardReader(String shardId, KinesisPosition resume, long notBefore, KinesisShardGraph graph) {
             this.shardId = shardId;
+            this.open = graph.isOpen(shardId);
             this.resume = resume;
             this.notBefore = notBefore;
+            this.ancestors = graph.ancestorsOf(shardId);
         }
     }
 
@@ -79,6 +88,7 @@ final class KinesisReader {
 
     private final KinesisClient kinesis;
     private final KinesisStream stream;
+    private final KinesisSlice slice;
     private final long pollIntervalNanos;
     private final AtomicLong skipped;
     private final List<ShardReader> readers = new ArrayList<>();
@@ -87,49 +97,50 @@ final class KinesisReader {
     private int turn;
 
     /**
-     * @param start     the position in each shard to read
+     * @param start     the position in each Kinesis shard to read, none of them left out
+     * @param graph     which of them came from which
      * @param notBefore skip records that arrived before this time, or 0
      */
-    KinesisReader(KinesisClient kinesis, KinesisStream stream, long pollIntervalMillis, AtomicLong skipped,
-                  Map<String, KinesisPosition> start, long notBefore) throws InterruptedException {
+    KinesisReader(KinesisClient kinesis, KinesisStream stream, KinesisSlice slice, long pollIntervalMillis, AtomicLong skipped,
+                  KinesisShardGraph graph, Map<String, KinesisPosition> start, long notBefore) throws InterruptedException {
         this.kinesis = kinesis;
         this.stream = stream;
+        this.slice = slice;
         this.pollIntervalNanos = TimeUnit.MILLISECONDS.toNanos(pollIntervalMillis);
         this.skipped = skipped;
-        Map<String, Shard> shards = stream.allShards();
         long now = System.currentTimeMillis();
-        for (Map.Entry<String, KinesisPosition> entry : start.entrySet()) {
-            String shardId = entry.getKey();
-            KinesisPosition position = entry.getValue();
-            if (!shards.containsKey(shardId)) {
-                List<String> children = KinesisStream.childrenOf(shards, shardId);
-                if (children.isEmpty()) {
-                    throw new MessiNotCompatibleCursorException("The stream " + stream.name + " has no shard " + shardId);
-                }
-                log.warn("Shard {} of {} has expired; continuing with the shards that followed it", shardId, stream.name);
-                children.forEach(child -> add(child, KinesisPosition.OLDEST, notBefore, now));
-                continue;
-            }
-            add(shardId, position, Math.max(notBefore, position.type() == KinesisPosition.Type.TIME ? position.timestamp() : 0), now);
-        }
+        start.forEach((shardId, position) -> {
+            long from = Math.max(notBefore, position.type() == KinesisPosition.Type.TIME ? position.timestamp() : 0);
+            readers.add(new ShardReader(shardId, position, from, graph));
+            taken.put(shardId, position.type() == KinesisPosition.Type.LATEST ? KinesisPosition.time(now) : position);
+        });
         for (ShardReader reader : readers) {
-            if (reader.resume.type() == KinesisPosition.Type.LATEST) {
-                reader.iterator = iterator(reader); // fixes "latest" now, not at the first receive
-                reader.resume = KinesisPosition.time(now);
-            } else if (reader.resume.hasSequenceNumber()) {
-                try {
-                    reader.iterator = iterator(reader);
-                } catch (InvalidArgumentException e) {
-                    throw new MessiNotCompatibleCursorException(
-                            "Not a sequence number of shard " + reader.shardId + ": " + reader.resume.sequenceNumber(), e);
+            try {
+                if (reader.resume.type() == KinesisPosition.Type.LATEST) {
+                    reader.iterator = KinesisStream.retrying(() -> iterator(reader)); // fixes "latest" now
+                    reader.resume = KinesisPosition.time(now);
+                } else if (reader.resume.hasSequenceNumber()) {
+                    reader.iterator = KinesisStream.retrying(() -> iterator(reader));
                 }
+            } catch (InvalidArgumentException e) {
+                throw new MessiNotCompatibleCursorException(
+                        "Not a sequence number of shard " + reader.shardId + ": " + reader.resume.sequenceNumber(), e);
+            } catch (SdkException e) {
+                throw new MessiException("Reading shard " + reader.shardId + " of " + stream.name + " failed: " + e.getMessage(), e);
             }
         }
     }
 
-    private void add(String shardId, KinesisPosition position, long notBefore, long now) {
-        readers.add(new ShardReader(shardId, position, notBefore));
-        taken.put(shardId, position.type() == KinesisPosition.Type.LATEST ? KinesisPosition.time(now) : position);
+    private boolean isWaiting(ShardReader reader) {
+        return readers.stream().anyMatch(other -> reader.ancestors.contains(other.shardId));
+    }
+
+    /**
+     * Read no more of a Kinesis shard, and forget what was fetched of it.
+     */
+    void drop(String shardId) {
+        readers.removeIf(reader -> reader.shardId.equals(shardId));
+        buffer.removeIf(next -> next instanceof Fetched fetched && fetched.shardId().equals(shardId));
     }
 
     /**
@@ -144,7 +155,7 @@ final class KinesisReader {
             }
             EndOfShard end = (EndOfShard) next;
             taken.remove(end.shardId());
-            end.children().forEach(child -> taken.put(child,
+            end.children().forEach(child -> taken.putIfAbsent(child,
                     end.notBefore() > 0 ? KinesisPosition.time(end.notBefore()) : KinesisPosition.OLDEST));
         }
         return null;
@@ -166,12 +177,21 @@ final class KinesisReader {
      * Everything there was has been fetched and taken.
      */
     boolean isCaughtUp() {
-        return buffer.isEmpty() && readers.stream().allMatch(reader -> reader.caughtUp);
+        return buffer.isEmpty() && readers.stream().allMatch(reader -> reader.caughtUp || isWaiting(reader));
     }
 
     long nanosUntilNextRequest() {
         long now = System.nanoTime();
-        return readers.stream().mapToLong(reader -> reader.nextRequest - now).min().orElse(pollIntervalNanos);
+        return readers.stream().filter(reader -> !isWaiting(reader))
+                .mapToLong(reader -> reader.nextRequest - now).min().orElse(pollIntervalNanos);
+    }
+
+    /**
+     * All that was there has been fetched and taken, at one moment or another for each shard: where a search ends,
+     * however busy the stream is.
+     */
+    boolean isSearched() {
+        return buffer.isEmpty() && readers.stream().allMatch(reader -> reader.reachedTip || isWaiting(reader));
     }
 
     /**
@@ -183,7 +203,7 @@ final class KinesisReader {
         long now = System.nanoTime();
         for (int i = 0; i < readers.size(); i++) {
             ShardReader reader = readers.get(Math.floorMod(turn + i, readers.size()));
-            if (reader.nextRequest - now <= 0) {
+            if (reader.nextRequest - now <= 0 && !isWaiting(reader)) {
                 turn = Math.floorMod(turn + i + 1, readers.size());
                 fetch(reader);
                 return true;
@@ -207,9 +227,10 @@ final class KinesisReader {
             }
             String next = response.nextShardIterator();
             long behind = response.millisBehindLatest() == null ? 0 : response.millisBehindLatest();
-            reader.caughtUp = response.records().isEmpty() && behind == 0;
-            reader.nextRequest = System.nanoTime() + (reader.caughtUp ? pollIntervalNanos : BUSY_PAUSE_NANOS);
             boolean ended = next == null || (response.hasChildShards() && !response.childShards().isEmpty());
+            reader.caughtUp = !ended && response.records().isEmpty() && behind == 0;
+            reader.reachedTip |= !ended && reader.open && behind == 0;
+            reader.nextRequest = System.nanoTime() + (reader.caughtUp ? pollIntervalNanos : BUSY_PAUSE_NANOS);
             // after the end, an iterator would be made again from the last record fetched, should end() fail
             reader.iterator = ended ? null : next;
             if (ended) {
@@ -220,6 +241,13 @@ final class KinesisReader {
             reader.iterator = null; // a new one continues after the last record fetched
         } catch (ProvisionedThroughputExceededException e) {
             backOff(reader, e);
+        } catch (ResourceNotFoundException e) {
+            if (stream.allShardsInterruptibly().containsKey(reader.shardId)) { // throws if the stream is gone
+                throw new MessiException("Reading shard " + reader.shardId + " of " + stream.name + " failed: " + e.getMessage(), e);
+            }
+            log.warn("Shard {} of {} has expired while it was read; continuing with the shards that followed it",
+                    reader.shardId, stream.name);
+            end(reader, List.of());
         } catch (AbortedException e) {
             Thread.interrupted();
             throw new InterruptedException("Interrupted while reading " + stream.name);
@@ -252,6 +280,9 @@ final class KinesisReader {
             if (!message.hasUlid()) {
                 throw new InvalidProtocolBufferException("The message has no ULID");
             }
+            if (!slice.contains(message)) {
+                return;
+            }
             buffer.add(new Fetched(MessiMessages.stored(message, MessiULIDUtils.toUlid(message.getUlid()), TECHNOLOGY,
                     reader.shardId, record.sequenceNumber(), arrival), reader.shardId, record.sequenceNumber(), arrival));
         } catch (InvalidProtocolBufferException e) {
@@ -261,37 +292,68 @@ final class KinesisReader {
         }
     }
 
-    private void end(ShardReader reader, List<String> announced) {
-        Map<String, Shard> shards = stream.allShards();
+    private void end(ShardReader reader, List<String> announced) throws InterruptedException {
+        Map<String, Shard> shards;
+        try {
+            shards = stream.allShardsInterruptibly();
+        } catch (MessiException e) {
+            backOff(reader, e);
+            return;
+        }
         if (!shards.keySet().containsAll(announced)) {
             backOff(reader, new MessiException("The shards after " + reader.shardId + " are not listed yet"));
             return;
         }
-        List<String> children = KinesisStream.childrenOf(shards, reader.shardId);
+        KinesisShardGraph graph = new KinesisShardGraph(shards, slice);
+        List<String> children = graph.childrenOf(reader.shardId);
+        if (children.isEmpty()) {
+            if (shards.containsKey(reader.shardId)) {
+                backOff(reader, new MessiException("The shards after " + reader.shardId + " are not listed yet"));
+                return;
+            }
+            // it and those right after it have expired: whatever no other reader leads to follows
+            Map<String, KinesisPosition> others = new LinkedHashMap<>();
+            readers.stream().filter(other -> other != reader).forEach(other -> others.put(other.shardId, other.resume));
+            children = graph.complete(others, KinesisPosition.OLDEST).keySet().stream()
+                    .filter(id -> !others.containsKey(id))
+                    .toList();
+        }
         readers.remove(reader);
         for (String child : children) {
-            readers.add(new ShardReader(child, KinesisPosition.OLDEST, reader.notBefore));
+            if (readers.stream().noneMatch(other -> other.shardId.equals(child))) { // the other parent of a merge
+                readers.add(new ShardReader(child, KinesisPosition.OLDEST, reader.notBefore, graph));
+            }
         }
         buffer.add(new EndOfShard(reader.shardId, children, reader.notBefore));
         log.info("Shard {} of {} has been read to its end; continuing with {}", reader.shardId, stream.name, children);
     }
 
     private String iterator(ShardReader reader) {
+        KinesisPosition position = reader.resume;
+        if (position.type() != KinesisPosition.Type.TIME || position.timestamp() <= 0) {
+            return iterator(reader.shardId, position, 0);
+        }
+        // Kinesis refuses a time ahead of its own clock; records from before the position are skipped on arrival
+        long from = Math.min(position.timestamp(), System.currentTimeMillis());
+        try {
+            return iterator(reader.shardId, position, from);
+        } catch (InvalidArgumentException e) {
+            return iterator(reader.shardId, position, Math.max(1, from - CLOCK_SKEW_MILLIS));
+        }
+    }
+
+    private String iterator(String shardId, KinesisPosition position, long time) {
         GetShardIteratorRequest.Builder request = GetShardIteratorRequest.builder()
                 .streamName(stream.name)
-                .shardId(reader.shardId);
-        KinesisPosition position = reader.resume;
+                .shardId(shardId);
         switch (position.type()) {
             case OLDEST -> request.shardIteratorType(ShardIteratorType.TRIM_HORIZON);
             case LATEST -> request.shardIteratorType(ShardIteratorType.LATEST);
             case TIME -> {
-                if (position.timestamp() <= 0) {
+                if (time <= 0) {
                     request.shardIteratorType(ShardIteratorType.TRIM_HORIZON);
-                } else if (position.timestamp() > System.currentTimeMillis()) {
-                    request.shardIteratorType(ShardIteratorType.LATEST); // notBefore filters what comes too early
                 } else {
-                    request.shardIteratorType(ShardIteratorType.AT_TIMESTAMP)
-                            .timestamp(Instant.ofEpochMilli(position.timestamp()));
+                    request.shardIteratorType(ShardIteratorType.AT_TIMESTAMP).timestamp(Instant.ofEpochMilli(time));
                 }
             }
             case AT -> request.shardIteratorType(ShardIteratorType.AT_SEQUENCE_NUMBER)

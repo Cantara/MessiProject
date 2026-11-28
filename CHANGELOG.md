@@ -28,7 +28,8 @@ The modules, which lived in six repositories, are one project with one version. 
 - Java 17.
 - `memory` is rewritten as the reference provider.
 - The filesystem, S3 and GCS providers are rebuilt on `messi-avro`. S3 and GCS could not be used before.
-- The SQS and Kinesis providers are rewritten. Kinesis has one stream per topic and follows resharding.
+- The SQS and Kinesis providers are rewritten. Kinesis has one stream per topic and fixed shards `0`..`N-1` that
+  stay through resharding.
 
 ### Removed
 

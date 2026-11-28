@@ -66,7 +66,8 @@ does not have is `UnsupportedOperationException`.
   always be passed to `shardOf`; an unknown id is an `IllegalArgumentException`.
 - A message goes to the shard of its partition key. Providers that choose the shard themselves use
   `MessiShardRouter`: the first 8 bytes of the MD5 of the key, unsigned, modulo the shard count; a message without a
-  key goes to shard `0`. Kinesis uses AWS's own hashing.
+  key goes to shard `0`. Kinesis routes the same way and gives AWS a hash key inside
+  the shard's own part of the hash key space, so a topic's shards stay the same when its stream is split and merged.
 - Order holds per shard, not across shards.
 - A checkpoint of one shard is refused on another.
 - The number of shards of a topic is fixed when it is created.

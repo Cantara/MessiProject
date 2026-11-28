@@ -12,7 +12,7 @@ What each provider supports, its configuration and its limits. The behaviour the
 | Compare cursors | yes | yes | no | within one Kinesis shard |
 | External id, time and sequence cursors | yes | yes | no | yes |
 | `seek(time)` goes by | the ULID | the ULID | no | arrival at Kinesis |
-| `shards()` | `0`..`N-1` | `0`..`N-1` | `null` | shard lineages |
+| `shards()` | `0`..`N-1` | `0`..`N-1` | `null` | `0`..`N-1` |
 | Order | per shard | per shard | none; per message group on FIFO | per partition key |
 
 `discard` accepts messages and keeps none.
@@ -61,6 +61,10 @@ Keep `local-temp-folder` on disk that outlives the process, one folder per store
 gets `MessiWriterConflictException`; no message is overwritten. In a topic with several shards a writer takes a shard
 when it first publishes to it, so processes that publish different keys can share a topic. Each process needs its own
 `local-temp-folder`.
+
+**Damaged windows.** A starting writer uploads what a crash left in `local-temp-folder`. A window it cannot read (a
+damaged file, or a codec whose library is not on the class path) is kept, and the writer does not start until the
+cause is fixed or the file is moved away.
 
 | Key | Default | |
 |---|---|---|
@@ -136,6 +140,9 @@ message can then arrive after a later one of its group.
 | `queue.long-poll-seconds` | 4 | 1 to 20 |
 | `publish.attempts` | 5 | |
 | `publish.backoff.ms` | 100 | doubled each time |
+| `max.connections` | 500 | each consumer that waits for a message holds one |
+
+`close()` waits for the long polls under way, at most `queue.long-poll-seconds`.
 
 A received body that is not a Messi message is not delivered and not deleted; the queue's redrive policy moves it to
 the dead-letter queue. A queue you create yourself should have one.
@@ -147,14 +154,19 @@ Permissions: `sqs:GetQueueUrl`, `sqs:SendMessage`, `sqs:ReceiveMessage`, `sqs:De
 
 A topic is one data stream, `stream.prefix` + topic.
 
-**Shards.** A Messi shard is a *lineage*: a Kinesis shard and the shards it was split into. A consumer follows a
-split. After a merge, the new shard belongs to the lineage of its first parent. Order holds per partition key; across
-a split or merge it does not hold between keys, and after a merge the other parent may be read later than the child.
-A message without a partition key goes to the first shard.
+**Shards.** A topic is created with `stream.shardcount` Messi shards, `0`..`N-1`, and as many Kinesis shards. The number
+is kept with the stream in the tag `messi.shards`; a stream without the tag, such as one you made yourself, has one
+Messi shard (add the tag before anything is published to give it more). Never change the tag of a stream in use.
+A message goes to the shard of its partition key, as on the other providers: the producer gives Kinesis a hash key
+inside that shard's part of the hash key space. So you may split and merge the stream as you like; the Messi shards
+stay, each read from the Kinesis shards that cover its part. After a split or merge a Kinesis shard is read when those
+before it are done, so order holds per partition key. Closed Kinesis shards that pass the retention are skipped.
 
-**Cursors.** A checkpoint holds a position for each Kinesis shard being read. A cursor at a ULID searches one minute
-either side of the ULID's time. Time positions compare your clock with the service's, so keep clocks in step. There
-is no last message; `cursorAfterLastMessage()` is "from now".
+**Cursors.** A checkpoint holds a position for each Kinesis shard being read. Keep `currentPosition()` to resume: the
+cursor of a message says nothing about the Kinesis shards beside its own, and starts them at the time it arrived. A
+cursor at a ULID starts looking one minute before the ULID's time. Time positions compare your clock with the
+service's, so keep clocks synchronised. `providerSequenceNumber` is refused where it could belong to several Kinesis
+shards. There is no last message; `cursorAfterLastMessage()` is "from now".
 
 **Publishing.** A request holds one message per partition key, so that a retry cannot reorder a key. With
 `publish.order=batched` it holds as many as fit: faster with few keys, but a refused record can then arrive after a
@@ -171,11 +183,12 @@ twice.
 | `kinesis.endpoint` | | an emulator |
 | `stream.prefix` | empty | |
 | `stream.autocreate` | false | |
-| `stream.shardcount` | 1 | of a created stream |
+| `stream.shardcount` | 1 | Messi and Kinesis shards of a created stream, at most 1024 |
 | `poll-interval` | 1000 | milliseconds between reads when caught up |
 | `publish.order` | `strict` | or `batched` |
 | `publish.attempts` | 10 | |
 | `publish.backoff.ms` | 100 | doubled each time, at most 5 s |
 
 Permissions: `kinesis:DescribeStreamSummary`, `kinesis:ListShards`, `kinesis:GetShardIterator`,
-`kinesis:GetRecords`, `kinesis:PutRecords`; with autocreate also `kinesis:CreateStream`.
+`kinesis:GetRecords`, `kinesis:PutRecords`, `kinesis:ListTagsForStream`; with autocreate also `kinesis:CreateStream`
+and `kinesis:AddTagsToStream`.

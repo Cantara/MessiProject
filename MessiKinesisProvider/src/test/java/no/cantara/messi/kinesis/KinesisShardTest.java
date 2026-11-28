@@ -21,9 +21,4 @@ public class KinesisShardTest extends MessiShardTck {
         capabilities.add(Capability.MULTI_SHARD);
         return capabilities;
     }
-
-    @Override
-    protected boolean routesWithMessiShardRouter() {
-        return false; // Kinesis hashes partition keys itself
-    }
 }

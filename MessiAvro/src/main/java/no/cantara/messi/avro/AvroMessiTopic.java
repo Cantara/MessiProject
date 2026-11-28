@@ -1,5 +1,7 @@
 package no.cantara.messi.avro;
 
+import no.cantara.messi.api.MessiException;
+import java.util.concurrent.TimeUnit;
 import no.cantara.messi.api.MessiClosedException;
 import no.cantara.messi.api.MessiTopic;
 
@@ -37,11 +39,33 @@ public class AvroMessiTopic implements MessiTopic {
         requireOpen();
         AvroMessiProducer producer = new AvroMessiProducer(this, client.createTopic(name));
         producers.add(producer);
+        client.opened(producer);
         return producer;
     }
 
     synchronized void closed(AvroMessiProducer producer) {
         producers.remove(producer);
+        notifyAll();
+        client.released(producer);
+    }
+
+    /**
+     * Wait for producers that another thread is closing.
+     */
+    private synchronized void awaitProducers() {
+        long end = System.nanoTime() + client.closeWaitNanos();
+        while (!producers.isEmpty()) {
+            long left = end - System.nanoTime();
+            if (left <= 0) {
+                throw new MessiException("Producers of topic " + name + " are still closing");
+            }
+            try {
+                TimeUnit.NANOSECONDS.timedWait(this, left);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new MessiException("Interrupted while the producers of topic " + name + " closed", e);
+            }
+        }
     }
 
     @Override
@@ -86,9 +110,6 @@ public class AvroMessiTopic implements MessiTopic {
         List<AvroMessiProducer> open;
         List<AvroMessiShard> openShards;
         synchronized (this) {
-            if (closed) {
-                return;
-            }
             closed = true;
             open = new ArrayList<>(producers);
             openShards = new ArrayList<>(shards.values());
@@ -100,6 +121,11 @@ public class AvroMessiTopic implements MessiTopic {
             } catch (RuntimeException e) {
                 problem = AvroMessiClient.collect(problem, e);
             }
+        }
+        try {
+            awaitProducers();
+        } catch (MessiException e) {
+            problem = AvroMessiClient.collect(problem, e);
         }
         openShards.forEach(AvroMessiShard::close);
         if (problem != null) {
