@@ -170,6 +170,24 @@ public abstract class MessiStreamingTck extends AbstractMessiTck {
         }
     }
 
+    /**
+     * The cancel comes while the receive is under way, so a message may already be on its way to the abandoned future.
+     */
+    @Test
+    @Requires({Capability.STREAMING, Capability.RETAINS})
+    public void thatAReceiveRightAfterACancelledOneSeesTheSameMessage() throws Exception {
+        try (MessiStreamingConsumer consumer = shard.streamingConsumer(shard.cursorHead());
+             MessiProducer producer = topic.producer()) {
+            for (int i = 0; i < 10; i++) {
+                CompletableFuture<?> abandoned = consumer.receiveAsync();
+                Thread.sleep(i * 13L); // cancel at different places in the receive
+                abandoned.cancel(true);
+                producer.publish(messages("a" + i, "b" + i));
+                assertEquals(externalIds(receive(consumer, 2)), List.of("a" + i, "b" + i), "round " + i);
+            }
+        }
+    }
+
     @Test
     @Requires({Capability.STREAMING, Capability.RETAINS})
     public void thatEveryConsumerReadsTheWholeStream() throws Exception {

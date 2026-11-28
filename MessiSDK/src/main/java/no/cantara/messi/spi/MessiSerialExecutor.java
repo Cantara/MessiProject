@@ -28,8 +28,10 @@ public final class MessiSerialExecutor {
     private final String name;
     private final Set<CompletableFuture<?>> pending = ConcurrentHashMap.newKeySet();
     private ExecutorService executor;
-    private Thread thread;
+    private volatile Thread thread;
     private volatile boolean closed;
+    private final Object running = new Object();
+    private CompletableFuture<?> runningFuture; // guarded by running
 
     public MessiSerialExecutor(String name) {
         this.name = name;
@@ -55,20 +57,57 @@ public final class MessiSerialExecutor {
         }
         pending.add(future);
         future.whenComplete((v, t) -> pending.remove(future));
-        executor.execute(() -> {
+        executor.execute(() -> run(task, onDiscard, future));
+        return future;
+    }
+
+    private <T> void run(Task<T> task, Consumer<T> onDiscard, CompletableFuture<T> future) {
+        setRunning(future);
+        try {
             if (future.isDone()) {
                 return;
             }
-            try {
-                T result = task.run(future::isDone);
-                if (!future.complete(result) && result != null && onDiscard != null) {
-                    onDiscard.accept(result);
-                }
-            } catch (Throwable t) {
-                future.completeExceptionally(t);
+            T result = task.run(future::isDone);
+            if (!future.complete(result) && result != null && onDiscard != null) {
+                onDiscard.accept(result);
             }
-        });
-        return future;
+        } catch (Throwable t) {
+            setRunning(null); // nothing to take back, so settle() need not wait for what the failure sets off
+            future.completeExceptionally(t);
+        } finally {
+            setRunning(null);
+        }
+    }
+
+    private void setRunning(CompletableFuture<?> future) {
+        synchronized (running) {
+            runningFuture = future;
+            running.notifyAll();
+        }
+    }
+
+    /**
+     * Wait until a task whose future was cancelled has stopped and given back what it took. A consumer calls this
+     * before it looks at its position, so that a call that follows a cancel sees the position without the cancelled
+     * receive. Returns at once on the executor's own thread.
+     */
+    public void settle() {
+        if (Thread.currentThread() == thread) {
+            return;
+        }
+        boolean interrupted = false;
+        synchronized (running) {
+            while (runningFuture != null && runningFuture.isCompletedExceptionally()) {
+                try {
+                    running.wait();
+                } catch (InterruptedException e) {
+                    interrupted = true; // the wait is short: the task polls its stop signal
+                }
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     /**
