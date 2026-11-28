@@ -3,33 +3,35 @@ package no.cantara.messi.cloudstorage;
 import com.google.auth.oauth2.ComputeEngineCredentials;
 import com.google.auth.oauth2.GoogleCredentials;
 import com.google.auth.oauth2.ServiceAccountCredentials;
-import com.google.cloud.storage.Storage;
+import com.google.cloud.NoCredentials;
 import com.google.cloud.storage.StorageOptions;
 import no.cantara.config.ApplicationProperties;
 import no.cantara.messi.api.MessiClient;
 import no.cantara.messi.api.MessiClientFactory;
-import no.cantara.messi.avro.AvroMessiUtils;
+import no.cantara.messi.api.MessiException;
+import no.cantara.messi.avro.AvroSettings;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
-import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.StandardOpenOption;
-import java.util.Arrays;
+import java.util.List;
 
+/**
+ * Alias {@code gcs}. Required: {@code gcs.bucket-name} and {@code local-temp-folder}. Optional:
+ * <ul>
+ * <li>{@code gcs.key-prefix}: keys are written under it</li>
+ * <li>{@code gcs.credential-provider}: {@code default} (Application Default Credentials, the default),
+ * {@code service-account} with {@code gcs.service-account.key-file}, {@code compute-engine}, or {@code none} (an
+ * emulator)</li>
+ * <li>{@code gcs.endpoint}: another endpoint, such as a local emulator</li>
+ * <li>{@code gcs.project-id}</li>
+ * </ul>
+ * and the keys of {@link AvroSettings}.
+ */
 public class GCSMessiClientFactory implements MessiClientFactory {
 
-    static Storage getWritableStorage(GoogleCredentials sourceCredentials) {
-        GoogleCredentials scopedCredentials = sourceCredentials.createScoped(Arrays.asList("https://www.googleapis.com/auth/devstorage.read_write"));
-        Storage storage = StorageOptions.newBuilder().setCredentials(scopedCredentials).build().getService();
-        return storage;
-    }
-
-    static Storage getReadOnlyStorage(GoogleCredentials sourceCredentials) {
-        GoogleCredentials scopedCredentials = sourceCredentials.createScoped(Arrays.asList("https://www.googleapis.com/auth/devstorage.read_only"));
-        Storage storage = StorageOptions.newBuilder().setCredentials(scopedCredentials).build().getService();
-        return storage;
-    }
+    private static final String SCOPE = "https://www.googleapis.com/auth/devstorage.read_write";
 
     @Override
     public Class<?> providerClass() {
@@ -41,70 +43,52 @@ public class GCSMessiClientFactory implements MessiClientFactory {
         return "gcs";
     }
 
-    public String providerTechnology() {
-        return alias();
-    }
-
     @Override
     public MessiClient create(ApplicationProperties configuration) {
-        String bucket = configuration.get("gcs.bucket-name");
-        if (bucket == null) {
-            throw new IllegalArgumentException("Missing configuration property: gcs.bucket-name");
+        String bucket = required(configuration, "gcs.bucket-name");
+        AvroSettings settings = AvroSettings.of(configuration);
+        StorageOptions.Builder options = StorageOptions.newBuilder();
+        String endpoint = configuration.get("gcs.endpoint");
+        if (endpoint != null && !endpoint.isBlank()) {
+            options.setHost(endpoint);
         }
-
-        String localTempFolderConfig = configuration.get("local-temp-folder");
-        if (localTempFolderConfig == null) {
-            throw new IllegalArgumentException("Missing configuration property: local-temp-folder");
+        String project = configuration.get("gcs.project-id");
+        if (project != null && !project.isBlank()) {
+            options.setProjectId(project);
         }
-        Path localTempFolder = Paths.get(localTempFolderConfig);
-
-        String avroFileMaxSecondsConfig = configuration.get("avro-file.max.seconds");
-        if (avroFileMaxSecondsConfig == null) {
-            throw new IllegalArgumentException("Missing configuration property: avro-file.max.seconds");
-        }
-        long avroMaxSeconds = Long.parseLong(avroFileMaxSecondsConfig);
-
-        String avroFileMaxBytesConfig = configuration.get("avro-file.max.bytes");
-        if (avroFileMaxBytesConfig == null) {
-            throw new IllegalArgumentException("Missing configuration property: avro-file.max.bytes");
-        }
-        long avroMaxBytes = Long.parseLong(avroFileMaxBytesConfig);
-
-        String avroFileSyncIntervalConfig = configuration.get("avro-file.sync.interval");
-        if (avroFileSyncIntervalConfig == null) {
-            throw new IllegalArgumentException("Missing configuration property: avro-file.sync.interval");
-        }
-        int avroSyncInterval = Integer.parseInt(avroFileSyncIntervalConfig);
-
-        String gcsListingMinIntervalSecondsConfig = configuration.get("gcs.listing.min-interval-seconds");
-        if (gcsListingMinIntervalSecondsConfig == null) {
-            throw new IllegalArgumentException("Missing configuration property: gcs.listing.min-interval-seconds");
-        }
-        int gcsFileListingMaxIntervalSeconds = Integer.parseInt(gcsListingMinIntervalSecondsConfig);
-
-        String credentialProvider = configuration.get("gcs.credential-provider", "service-account");
-
-        GoogleCredentials credentials;
-        if ("service-account".equalsIgnoreCase(credentialProvider)) {
-            try {
-                String gcsServiceAccountKeyFileConfig = configuration.get("gcs.service-account.key-file");
-                if (gcsServiceAccountKeyFileConfig == null) {
-                    throw new IllegalArgumentException("Missing configuration property: gcs.service-account.key-file");
-                }
-                Path serviceAccountKeyPath = Paths.get(gcsServiceAccountKeyFileConfig);
-                credentials = ServiceAccountCredentials.fromStream(Files.newInputStream(serviceAccountKeyPath, StandardOpenOption.READ));
-            } catch (IOException e) {
-                throw new RuntimeException(e);
+        String provider = configuration.get("gcs.credential-provider", "default");
+        switch (provider.toLowerCase()) {
+            case "default" -> {
             }
-        } else if ("compute-engine".equalsIgnoreCase(credentialProvider)) {
-            credentials = ComputeEngineCredentials.create();
-        } else {
-            throw new IllegalArgumentException("'gcs.credential-provider' must be one of 'service-account' or 'compute-engine'");
+            case "service-account" -> options.setCredentials(serviceAccount(required(configuration, "gcs.service-account.key-file")));
+            case "compute-engine" -> options.setCredentials(ComputeEngineCredentials.create());
+            case "none" -> options.setCredentials(NoCredentials.getInstance());
+            default -> throw new IllegalArgumentException(
+                    "gcs.credential-provider must be 'default', 'service-account', 'compute-engine' or 'none': " + provider);
         }
+        GCSAvroStore store = new GCSAvroStore(options.build().getService(), bucket, configuration.get("gcs.key-prefix"));
+        try {
+            store.verifyAccess();
+        } catch (IOException e) {
+            store.close();
+            throw new MessiException("No access to " + store.location(), e);
+        }
+        return new GCSMessiClient(store, settings);
+    }
 
-        AvroMessiUtils readOnlyGcsMessiUtils = new GCSMessiUtils(getReadOnlyStorage(credentials), bucket);
-        Storage writableStorage = getWritableStorage(credentials);
-        AvroMessiUtils readWriteGcsMessiUtils = new GCSMessiUtils(writableStorage, bucket);
-        return new GCSMessiClient(localTempFolder, avroMaxSeconds, avroMaxBytes, avroSyncInterval, gcsFileListingMaxIntervalSeconds, readOnlyGcsMessiUtils, readWriteGcsMessiUtils, providerTechnology(), writableStorage, bucket);
+    private static GoogleCredentials serviceAccount(String keyFile) {
+        try (InputStream in = Files.newInputStream(Paths.get(keyFile))) {
+            return ServiceAccountCredentials.fromStream(in).createScoped(List.of(SCOPE));
+        } catch (IOException e) {
+            throw new IllegalArgumentException("Cannot read gcs.service-account.key-file: " + keyFile, e);
+        }
+    }
+
+    private static String required(ApplicationProperties configuration, String key) {
+        String value = configuration.get(key);
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException("Missing configuration property: " + key);
+        }
+        return value;
     }
 }

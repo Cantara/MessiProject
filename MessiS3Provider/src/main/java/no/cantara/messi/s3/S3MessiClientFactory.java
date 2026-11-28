@@ -3,46 +3,31 @@ package no.cantara.messi.s3;
 import no.cantara.config.ApplicationProperties;
 import no.cantara.messi.api.MessiClient;
 import no.cantara.messi.api.MessiClientFactory;
-import no.cantara.messi.avro.AvroMessiUtils;
+import no.cantara.messi.api.MessiException;
+import no.cantara.messi.avro.AvroSettings;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.S3ClientBuilder;
 
-import java.nio.file.Path;
-import java.nio.file.Paths;
+import java.io.IOException;
+import java.net.URI;
 
+/**
+ * Alias {@code s3}. Required: {@code s3.bucket-name} and {@code local-temp-folder}. Optional:
+ * <ul>
+ * <li>{@code s3.region}: otherwise the AWS default region chain</li>
+ * <li>{@code s3.key-prefix}: keys are written under it</li>
+ * <li>{@code s3.credential-provider}: {@code default} (the AWS default chain, the default) or {@code static} with
+ * {@code s3.access-key-id} and {@code s3.secret-access-key}</li>
+ * <li>{@code s3.endpoint}: another S3 endpoint, such as a local emulator; path-style addressing is then used</li>
+ * </ul>
+ * and the keys of {@link AvroSettings}.
+ */
 public class S3MessiClientFactory implements MessiClientFactory {
-
-    static S3Client getS3Client(ApplicationProperties configuration) {
-        String region = configuration.get("s3.region");
-        if (region == null) {
-            throw new IllegalArgumentException("Missing configuration property: s3.region");
-        }
-
-        String credentialProvider = configuration.get("s3.credential-provider", "default");
-        AwsCredentialsProvider awsCredentialsProvider;
-
-        if ("static".equalsIgnoreCase(credentialProvider)) {
-            String accessKey = configuration.get("s3.access-key-id");
-            String secretKey = configuration.get("s3.secret-access-key");
-            if (accessKey == null || secretKey == null) {
-                throw new IllegalArgumentException("Missing configuration properties: s3.access-key-id or s3.secret-access-key");
-            }
-            awsCredentialsProvider = StaticCredentialsProvider.create(AwsBasicCredentials.create(accessKey, secretKey));
-        } else if ("default".equalsIgnoreCase(credentialProvider)) {
-            awsCredentialsProvider = DefaultCredentialsProvider.create();
-        } else {
-            throw new IllegalArgumentException("'s3.credential-provider' must be one of 'static' or 'default'");
-        }
-
-        return S3Client.builder()
-                .region(Region.of(region))
-                .credentialsProvider(awsCredentialsProvider)
-                .build();
-    }
 
     @Override
     public Class<?> providerClass() {
@@ -54,52 +39,50 @@ public class S3MessiClientFactory implements MessiClientFactory {
         return "s3";
     }
 
-    public String providerTechnology() {
-        return alias();
-    }
-
     @Override
     public MessiClient create(ApplicationProperties configuration) {
-        String bucket = configuration.get("s3.bucket-name");
-        if (bucket == null) {
-            throw new IllegalArgumentException("Missing configuration property: s3.bucket-name");
+        String bucket = required(configuration, "s3.bucket-name");
+        AvroSettings settings = AvroSettings.of(configuration);
+        S3AvroStore store = new S3AvroStore(s3Client(configuration), bucket, configuration.get("s3.key-prefix"));
+        try {
+            store.verifyAccess();
+        } catch (IOException e) {
+            store.close();
+            throw new MessiException("No access to " + store.location(), e);
         }
+        return new S3MessiClient(store, settings);
+    }
 
-        String localTempFolderConfig = configuration.get("local-temp-folder");
-        if (localTempFolderConfig == null) {
-            throw new IllegalArgumentException("Missing configuration property: local-temp-folder");
+    static S3Client s3Client(ApplicationProperties configuration) {
+        S3ClientBuilder builder = S3Client.builder().credentialsProvider(credentials(configuration));
+        String region = configuration.get("s3.region");
+        if (region != null && !region.isBlank()) {
+            builder.region(Region.of(region));
         }
-        Path localTempFolder = Paths.get(localTempFolderConfig);
-
-        String avroFileMaxSecondsConfig = configuration.get("avro-file.max.seconds");
-        if (avroFileMaxSecondsConfig == null) {
-            throw new IllegalArgumentException("Missing configuration property: avro-file.max.seconds");
+        String endpoint = configuration.get("s3.endpoint");
+        if (endpoint != null && !endpoint.isBlank()) {
+            builder.endpointOverride(URI.create(endpoint)).forcePathStyle(true);
         }
-        long avroMaxSeconds = Long.parseLong(avroFileMaxSecondsConfig);
+        return builder.build();
+    }
 
-        String avroFileMaxBytesConfig = configuration.get("avro-file.max.bytes");
-        if (avroFileMaxBytesConfig == null) {
-            throw new IllegalArgumentException("Missing configuration property: avro-file.max.bytes");
+    private static AwsCredentialsProvider credentials(ApplicationProperties configuration) {
+        String provider = configuration.get("s3.credential-provider", "default");
+        if ("static".equalsIgnoreCase(provider)) {
+            return StaticCredentialsProvider.create(AwsBasicCredentials.create(
+                    required(configuration, "s3.access-key-id"), required(configuration, "s3.secret-access-key")));
         }
-        long avroMaxBytes = Long.parseLong(avroFileMaxBytesConfig);
-
-        String avroFileSyncIntervalConfig = configuration.get("avro-file.sync.interval");
-        if (avroFileSyncIntervalConfig == null) {
-            throw new IllegalArgumentException("Missing configuration property: avro-file.sync.interval");
+        if ("default".equalsIgnoreCase(provider)) {
+            return DefaultCredentialsProvider.builder().build();
         }
-        int avroSyncInterval = Integer.parseInt(avroFileSyncIntervalConfig);
+        throw new IllegalArgumentException("s3.credential-provider must be 'default' or 'static': " + provider);
+    }
 
-        String s3ListingMinIntervalSecondsConfig = configuration.get("s3.listing.min-interval-seconds");
-        if (s3ListingMinIntervalSecondsConfig == null) {
-            throw new IllegalArgumentException("Missing configuration property: s3.listing.min-interval-seconds");
+    private static String required(ApplicationProperties configuration, String key) {
+        String value = configuration.get(key);
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException("Missing configuration property: " + key);
         }
-        int s3FileListingMaxIntervalSeconds = Integer.parseInt(s3ListingMinIntervalSecondsConfig);
-
-        S3Client s3Client = getS3Client(configuration);
-
-        AvroMessiUtils readOnlyS3MessiUtils = new S3MessiUtils(s3Client, bucket);
-        AvroMessiUtils readWriteS3MessiUtils = new S3MessiUtils(s3Client, bucket);
-
-        return new S3MessiClient(localTempFolder, avroMaxSeconds, avroMaxBytes, avroSyncInterval, s3FileListingMaxIntervalSeconds, readOnlyS3MessiUtils, readWriteS3MessiUtils, providerTechnology(), s3Client, bucket);
+        return value;
     }
 }

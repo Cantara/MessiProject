@@ -40,6 +40,16 @@
             </dependency>
             <dependency>
                 <groupId>no.cantara.messi</groupId>
+                <artifactId>messi-s3-provider</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>no.cantara.messi</groupId>
+                <artifactId>messi-gcs-provider</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>no.cantara.messi</groupId>
                 <artifactId>messi-sqs-provider</artifactId>
                 <version>${project.version}</version>
             </dependency>
