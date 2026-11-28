@@ -58,6 +58,7 @@ does not have is `UnsupportedOperationException`.
 - The provider fills in `provider` (technology, publish time, shard id, sequence number where it has one) and sets
   `firstProvider` if the message has none. A message copied between providers keeps where it came from.
 - The external id is free text. No provider uses it in a file or object name.
+- `ordering` (group and sequence number) is carried as it is. Only SQS FIFO queues act on it.
 
 ## Shards
 
@@ -67,6 +68,8 @@ does not have is `UnsupportedOperationException`.
   `MessiShardRouter`: the first 8 bytes of the MD5 of the key, unsigned, modulo the shard count; a message without a
   key goes to shard `0`. Kinesis uses AWS's own hashing.
 - Order holds per shard, not across shards.
+- The number of shards of a topic is fixed when it is created.
+- A consumer reads one shard. `MessiTopicCheckpoint` holds the checkpoint of each shard of a topic as one string.
 
 ## Streaming consumers
 

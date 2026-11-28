@@ -1,5 +1,6 @@
 package no.cantara.messi.tck;
 
+import no.cantara.messi.api.MessiTopicCheckpoint;
 import no.cantara.messi.api.MessiCursor;
 import no.cantara.messi.api.MessiNotCompatibleCursorException;
 import no.cantara.messi.api.MessiShard;
@@ -77,6 +78,71 @@ public abstract class MessiShardTck extends AbstractMessiTck {
         }
         assertEquals(total, 60);
         assertTrue(usedShards > 1, "ten keys should not all land on one shard");
+    }
+
+    private static List<MessiMessage> keyed(int round) {
+        List<MessiMessage> messages = new ArrayList<>();
+        for (int key = 0; key < 10; key++) {
+            messages.add(message("k" + key + "-" + round).toBuilder().setPartitionKey("k" + key).build());
+        }
+        return messages;
+    }
+
+    @Test
+    @Requires({Capability.MULTI_SHARD, Capability.STREAMING, Capability.RETAINS})
+    public void thatATopicCheckpointResumesEveryShard() throws Exception {
+        publish(keyed(0).toArray(new MessiMessage[0]));
+        MessiTopicCheckpoint checkpoint = MessiTopicCheckpoint.empty();
+        int total = 0;
+        for (String shardId : topic.shards()) {
+            MessiShard one = topic.shardOf(shardId);
+            try (MessiStreamingConsumer consumer = one.streamingConsumer(checkpoint.cursorFor(one))) {
+                MessiMessage message = consumer.receive((int) patience().toMillis() / 5, TimeUnit.MILLISECONDS);
+                while (message != null) {
+                    total++;
+                    message = consumer.receive((int) silence().toMillis(), TimeUnit.MILLISECONDS);
+                }
+                checkpoint = checkpoint.with(shardId, consumer.currentPosition());
+            }
+        }
+        assertEquals(total, 10);
+        String stored = checkpoint.checkpoint();
+
+        publish(keyed(1).toArray(new MessiMessage[0]));
+        List<String> resumed = new ArrayList<>();
+        for (String shardId : topic.shards()) {
+            MessiShard one = topic.shardOf(shardId);
+            try (MessiStreamingConsumer consumer = one.streamingConsumer(MessiTopicCheckpoint.parse(stored).cursorFor(one))) {
+                MessiMessage message = consumer.receive((int) patience().toMillis() / 5, TimeUnit.MILLISECONDS);
+                while (message != null) {
+                    resumed.add(message.getExternalId());
+                    message = consumer.receive((int) silence().toMillis(), TimeUnit.MILLISECONDS);
+                }
+            }
+        }
+        java.util.Collections.sort(resumed);
+        assertEquals(resumed, externalIds(keyed(1)));
+    }
+
+    @Test
+    @Requires({Capability.MULTI_SHARD, Capability.STREAMING, Capability.RETAINS})
+    public void thatKeysStayOnTheirShardAcrossProducers() throws Exception {
+        publish(keyed(0).toArray(new MessiMessage[0]));
+        publish(keyed(1).toArray(new MessiMessage[0]));
+        publish(message("no key"));
+        int total = 0;
+        for (String shardId : topic.shards()) {
+            List<MessiMessage> received = drain(topic.shardOf(shardId));
+            total += received.size();
+            List<String> keys = received.stream().filter(MessiMessage::hasPartitionKey)
+                    .map(MessiMessage::getPartitionKey).collect(java.util.stream.Collectors.toList());
+            for (String key : keys) {
+                assertEquals(java.util.Collections.frequency(keys, key), 2, "both rounds of " + key + " on one shard");
+            }
+            assertEquals(received.stream().anyMatch(m -> !m.hasPartitionKey()), shardId.equals(topic.shards().get(0)),
+                    "a message without a key goes to the first shard");
+        }
+        assertEquals(total, 21);
     }
 
     @Test
