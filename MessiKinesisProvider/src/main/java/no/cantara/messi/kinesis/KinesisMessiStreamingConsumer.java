@@ -25,7 +25,8 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 /**
- * Reads one lineage of shards. After a split it reads the new shards side by side: the order holds per partition key.
+ * Reads one shard of Messi. Where it has several Kinesis shards, it reads them side by side: the order holds per
+ * partition key.
  * It asks Kinesis only while someone is receiving, so it has no threads or schedules of its own apart from the one that
  * serves {@code receiveAsync}.
  */
