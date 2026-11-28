@@ -41,22 +41,6 @@ public class KinesisMessiClient implements MessiClient {
     }
 
     @Override
-    public MessiCursor.Builder cursorOf() {
-        return new KinesisMessiCursor.Builder();
-    }
-
-    @Override
-    public MessiMessage lastMessage(String topic, String shardId) {
-        throw new UnsupportedOperationException("Kinesis does not suppor reading the last-message in stream, use time-based or sequence-based cursor instead");
-    }
-
-    @Override
-    public List<String> shards(String topic) {
-        MessiTopic messiTopic = topicOf(topic);
-        return messiTopic.shards();
-    }
-
-    @Override
     public boolean isClosed() {
         return closed.get();
     }
@@ -71,8 +55,7 @@ public class KinesisMessiClient implements MessiClient {
         kinesisAsyncClient.close();
     }
 
-    @Override
-    public MessiMetadataClient metadata(String topic) {
+        public MessiMetadataClient metadata(String topic) {
         throw new UnsupportedOperationException("Kinesis provider does not support metadata-client");
     }
 }

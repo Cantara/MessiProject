@@ -1,6 +1,10 @@
 package no.cantara.messi.api;
 
-public class MessiNoSuchExternalIdException extends RuntimeException {
+/**
+ * No message with the external id of a cursor was found within the cursor's time window.
+ */
+public class MessiNoSuchExternalIdException extends MessiException {
+
     public MessiNoSuchExternalIdException() {
     }
 
@@ -14,9 +18,5 @@ public class MessiNoSuchExternalIdException extends RuntimeException {
 
     public MessiNoSuchExternalIdException(Throwable cause) {
         super(cause);
-    }
-
-    public MessiNoSuchExternalIdException(String message, Throwable cause, boolean enableSuppression, boolean writableStackTrace) {
-        super(message, cause, enableSuppression, writableStackTrace);
     }
 }

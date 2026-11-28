@@ -2,18 +2,21 @@ package no.cantara.messi.api;
 
 import no.cantara.messi.protos.MessiMessage;
 
+/**
+ * A received message that waits for its ack.
+ */
 public interface MessiQueuingMessageHandle {
 
     /**
-     * Gets the received message.
-     *
      * @return the received message.
      */
     MessiMessage message();
 
     /**
-     * Delete a message from the corresponding server-side queue. This will avoid redelivery of this message, and marks
-     * overall progression in the queue. All messages consumed must eventually be deleted.
+     * Remove the message from the queue, so that it is not delivered again. Returns when the provider has accepted the
+     * ack.
+     *
+     * @throws MessiException if the ack failed; the message is then delivered again
      */
     void ack();
 }

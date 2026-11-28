@@ -2,40 +2,36 @@ package no.cantara.messi.api;
 
 import java.util.Set;
 
+/**
+ * A small key/value store that belongs to a topic, for checkpoints and other state of applications. Thread-safe.
+ * What is put is visible to every client of the same provider and configuration.
+ */
 public interface MessiMetadataClient {
 
     /**
-     * @return the name of the topic from which this metadata-client will read from and write to.
+     * @return the name of the topic.
      */
     String topic();
 
     /**
-     * @return an iterable with the keys of all the metadata entries stored for this topic.
+     * @return the keys that have a value.
      */
     Set<String> keys();
 
     /**
-     * Read value for a given key.
-     *
-     * @param key the key of the metadata entry.
-     * @return the value of the metadata entry.
+     * @return the value of the key, or {@code null} if it has none. The array is the caller's own copy.
      */
     byte[] get(String key);
 
     /**
-     * Write metadata value for a given key.
-     *
-     * @param key   the key of the metadata entry
-     * @param value the value of the metadata entry
-     * @return this metadata-client.
+     * @return this metadata client.
      */
     MessiMetadataClient put(String key, byte[] value);
 
     /**
-     * Remove the metadata entry associated with the given key.
+     * Removing a key without a value does nothing.
      *
-     * @param key the key of the metadata entry to remove
-     * @return this metadata-client.
+     * @return this metadata client.
      */
     MessiMetadataClient remove(String key);
 }

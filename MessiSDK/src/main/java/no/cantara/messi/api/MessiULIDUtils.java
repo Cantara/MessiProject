@@ -2,12 +2,13 @@ package no.cantara.messi.api;
 
 import de.huxhorn.sulky.ulid.ULID;
 import no.cantara.messi.protos.MessiUlid;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 public class MessiULIDUtils {
 
-    private static final Logger LOG = LoggerFactory.getLogger(MessiULIDUtils.class);
+    /**
+     * How far ahead of the clock a ULID set by a caller may be before a producer refuses it.
+     */
+    public static final long DEFAULT_FUTURE_TOLERANCE_MILLIS = 30_000;
 
     public static ULID.Value toUlid(MessiUlid messiUlid) {
         return new ULID.Value(messiUlid.getMsb(), messiUlid.getLsb());
@@ -42,38 +43,29 @@ public class MessiULIDUtils {
     }
 
     /**
-     * Generate a new unique ulid. If the previous timestamp is in the future, this method will block (sleep) the
-     * current thread (up to 30 seconds) until that time is reached in order to avoid non-increasing IDs. Newly
-     * generated IDs will be using the time of the system-clock and a random part for the ID unless previous id has same
-     * timestamp, then it will use the previous id + 1.
+     * Generate a ULID greater than the previous one. It has the time of the system clock and a random part. If the
+     * previous ULID has the same time or a later one (the clock stepped back, or a caller supplied it), the result is
+     * the previous ULID plus one. The call never waits.
      *
      * @param generator    the ulid generator
      * @param previousUlid the previous ulid in the sequence
      * @return the generated ulid
      */
     public static ULID.Value nextMonotonicUlid(ULID generator, ULID.Value previousUlid) {
-        /*
-         * Will spin until time ticks if next value overflows.
-         * Although theoretically possible, it is extremely unlikely that the loop will ever spin
-         */
-        ULID.Value value;
-        do {
-            long timestamp = System.currentTimeMillis();
-            long diff = timestamp - previousUlid.timestamp();
-            if (diff < 0) {
-                if (diff < -(30 * 1000)) {
-                    throw new IllegalStateException(String.format("Previous timestamp is in the future. Diff %d ms", -diff));
-                }
-                LOG.debug("Previous timestamp is in the future, waiting for time to catch up. Diff {} ms", -diff);
-                try {
-                    Thread.sleep(-diff);
-                } catch (InterruptedException e) {
-                    throw new RuntimeException(e);
-                }
-            }
-            // diff >= 0
-            value = generator.nextStrictlyMonotonicValue(previousUlid, timestamp).orElse(null);
-        } while (value == null);
-        return value;
+        long now = System.currentTimeMillis();
+        if (now > previousUlid.timestamp()) {
+            return generator.nextValue(now);
+        }
+        return previousUlid.increment();
+    }
+
+    /**
+     * @throws IllegalArgumentException if the ULID is further ahead of the clock than the tolerance
+     */
+    public static void requireNotInTheFuture(ULID.Value ulid, long toleranceMillis) {
+        long ahead = ulid.timestamp() - System.currentTimeMillis();
+        if (ahead > toleranceMillis) {
+            throw new IllegalArgumentException(String.format("ULID %s is %d ms ahead of the clock, more than the %d ms allowed", ulid, ahead, toleranceMillis));
+        }
     }
 }

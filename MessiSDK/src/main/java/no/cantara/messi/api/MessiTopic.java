@@ -2,62 +2,68 @@ package no.cantara.messi.api;
 
 import java.util.List;
 
+/**
+ * A handle of a topic: a named stream or queue, divided into one or more shards. Thread-safe.
+ */
 public interface MessiTopic extends AutoCloseable {
 
     /**
-     * @return the name of the topic from which this consumer will consume messages from.
+     * @return the name of the topic.
      */
     String name();
 
     /**
-     * Create a new producer on the topic. The producer can be used to produce messages on the topic stream.
+     * Create a producer on the topic.
      *
      * @return the producer.
+     * @throws MessiClosedException if the topic or the client is closed
      */
     MessiProducer producer();
 
     /**
-     * List all shards in topic. A null value indicates that the underlying technology does not support shards or does
-     * not support client control of shards. An empty list indicates that shards are supported by the underlying
-     * technology, but that the topic either does not exist or does not have any shards yet. A null value returned from
-     * this method indicates that null should be passed to other methods that require shardId, or use one of the default
-     * methods that does not require shardId to be specified.
+     * List the shards of the topic.
      *
-     * @return a list of names of the shards that exists in the topic, or null if shards are not supported.
+     * @return the shard ids, or {@code null} if the provider does not expose shards. With {@code null}, only
+     * {@link #firstShard()} exists. An empty list means the provider has shards but the topic does not exist yet.
      */
     default List<String> shards() {
         return null;
     }
 
     /**
-     * The first shard in the list. A convenience method for use-cases where either providers do not support shards or
-     * partitions (or does not allow client control of shard), or when the provider supports it but the system using it
-     * only ever uses a single shard. The return of this method can always be used to get a {@link MessiShard}.
+     * The first shard of the topic, for the many uses that need only one.
      *
-     * @return the first shard if multiple shards are supported, or a fixed string if shards are not supported.
+     * @return the first id of {@link #shards()}, or {@code "0"} if there is none. It can always be passed to
+     * {@link #shardOf(String)}.
      */
     default String firstShard() {
-        return "the-only-shard";
+        List<String> shards = shards();
+        return shards == null || shards.isEmpty() ? "0" : shards.get(0);
     }
 
+    /**
+     * @param shardId an id from {@link #shards()}, or {@link #firstShard()}
+     * @return the shard
+     * @throws IllegalArgumentException if the topic has no such shard
+     * @throws MessiClosedException     if the topic or the client is closed
+     */
     MessiShard shardOf(String shardId);
 
     /**
-     * Return a metadata-client that can be used for reading and writing metadata for this topic.
-     *
-     * @return a metadata-client for this topic.
+     * @return the key/value store of the topic.
      */
     MessiMetadataClient metadata();
 
     /**
-     * Get the client that this topic belongs to.
-     *
      * @return the client that this topic belongs to.
      */
     MessiClient client();
 
     boolean isClosed();
 
+    /**
+     * Close the producers, shards and consumers created through this handle. The stored messages stay.
+     */
     @Override
     void close();
 }

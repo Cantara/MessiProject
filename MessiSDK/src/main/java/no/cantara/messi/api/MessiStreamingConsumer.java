@@ -6,65 +6,52 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 /**
- * A subscription based consumer that can be used to receive and acknowledge messages on a stream.
+ * Reads one shard in order, keeping its own position. Use it from one thread at a time; {@link #close()} may be called
+ * from any thread.
  */
 public interface MessiStreamingConsumer extends AutoCloseable {
 
     /**
-     * @return the name of the topic from which this consumer will consume messages from.
+     * @return the name of the topic.
      */
     String topic();
 
     /**
-     * Receive the next message after the current position, or null if no message is available before the timeout. If
-     * successful, the current position for this consumer is updated to that of the returned message.
+     * Receive the next message, waiting at most the given time.
      *
-     * @param timeout the timeout in units as specified by the unit parameter.
-     * @param unit    the unit of the timeout, e.g. TimeUnit.SECONDS
-     * @return the next available message before the timeout occurs, or null if no next message is available before the
-     * timeout.
-     * @throws InterruptedException if the calling thread is interrupted while waiting on an available message.
-     * @throws MessiClosedException if method is called after this instance has been closed.
+     * @return the next message, or {@code null} if none arrived in time
+     * @throws InterruptedException if the thread is interrupted while waiting
+     * @throws MessiClosedException if the consumer is closed before or during the call
      */
     MessiMessage receive(int timeout, TimeUnit unit) throws InterruptedException, MessiClosedException;
 
     /**
-     * Asynchronously receive a message callback when the next message after the current position is available. The
-     * current position is also updated to that of the returned message right before calling the callback.
-     *
-     * @return a CompletableFuture representing the next available message.
+     * Receive the next message without blocking. The future never completes with {@code null}: it completes when a
+     * message is available, or exceptionally with {@link MessiClosedException} when the consumer is closed.
+     * Cancelling it leaves the message unread. Actions attached to the future may run on the consumer's own thread;
+     * they must not block on another receive of this consumer.
      */
     CompletableFuture<? extends MessiMessage> receiveAsync();
 
     /**
-     * Return the current position of the stream as a cursor. The cursor is positioned immediately after the most
-     * recently returned message. The returned cursor can be used to create a checkpoint.
-     *
-     * @return the current position as a cursor.
+     * @return a cursor positioned just after the last message received, or at the start position if none was received.
+     * Its {@link MessiCursor#checkpoint()} can be stored and resumed from.
      */
     MessiCursor currentPosition();
 
     /**
-     * Seek to a specific time in the stream. The stream will be positioned at the first message with matching timestamp
-     * or at the message immediately after if no message match the timestamp. The position will be inclusive, so that
-     * the next message returned by receive will be the message that the stream is positioned at.
+     * Position the consumer at the first message whose ULID time is at or after the timestamp.
      *
-     * @param timestamp the timestamp in milliseconds from epoch (1970)
+     * @param timestamp milliseconds since the epoch
+     * @throws UnsupportedOperationException if the provider cannot seek
      */
     void seek(long timestamp);
 
     /**
-     * Get the shard that this consumer belongs to.
-     *
-     * @return the shard that this consumer belongs to.
+     * @return the shard this consumer reads.
      */
     MessiShard shard();
 
-    /**
-     * Returns whether or not the consumer is closed.
-     *
-     * @return whether the consumer is closed.
-     */
     boolean isClosed();
 
     @Override

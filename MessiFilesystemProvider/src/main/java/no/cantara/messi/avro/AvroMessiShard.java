@@ -44,6 +44,16 @@ public class AvroMessiShard implements MessiShard {
     }
 
     @Override
+    public String id() {
+        return shardId;
+    }
+
+    @Override
+    public boolean isClosed() {
+        return closed.get();
+    }
+
+    @Override
     public boolean supportsStreaming() {
         return true;
     }

@@ -5,12 +5,18 @@ import de.huxhorn.sulky.ulid.ULID;
 import java.time.Duration;
 import java.time.Instant;
 
+/**
+ * A position in one shard. Cursors are created by {@link MessiShard}, and belong to it.
+ */
 public interface MessiCursor extends Comparable<MessiCursor> {
 
     /**
-     * Create a checkpoint by serializing this cursor.
+     * Serialize this cursor, to resume from it later with {@link MessiShard#cursorOfCheckpoint(String)}. Cursors of
+     * messages ({@link MessiShard#cursorAt}, {@link MessiShard#cursorAfter}) and
+     * {@link MessiStreamingConsumer#currentPosition()} can always be checkpointed.
      *
-     * @return a serialized cursor that can be used as a checkpoint.
+     * @return an opaque string, readable by this and later versions of the provider.
+     * @throws IllegalStateException if this kind of cursor cannot be checkpointed
      */
     String checkpoint();
 

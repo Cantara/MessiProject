@@ -2,14 +2,13 @@ package no.cantara.messi.discard;
 
 import no.cantara.messi.api.MessiMetadataClient;
 
-import java.util.Collections;
 import java.util.Set;
 
 public class DiscardingMessiMetadataClient implements MessiMetadataClient {
 
-    final String topic;
+    private final String topic;
 
-    public DiscardingMessiMetadataClient(String topic) {
+    DiscardingMessiMetadataClient(String topic) {
         this.topic = topic;
     }
 
@@ -20,7 +19,7 @@ public class DiscardingMessiMetadataClient implements MessiMetadataClient {
 
     @Override
     public Set<String> keys() {
-        return Collections.emptySet();
+        return Set.of();
     }
 
     @Override

@@ -2,152 +2,125 @@ package no.cantara.messi.api;
 
 import no.cantara.messi.protos.MessiMessage;
 
+/**
+ * One shard of a topic: an ordered sequence of messages. A shard supports streaming consumers, queuing consumers,
+ * or both. Thread-safe.
+ */
 public interface MessiShard extends AutoCloseable {
 
     /**
-     * Whether this consumer is a queuing-based consumer. A queuing-based consumer will always have a stateful
-     * subscription counterpart on the server-side that keeps track of the progress of the client in the messaging
-     * queue. Clients need to delete the message on the server after they are done processing a message in order to
-     * ensure that the message is not delivered again. The queuing-based consumer guarantees at-least-once semantics,
-     * and this is the easiest of the two consumer models to use as the client doesn't need to keep track of its own
-     * overall progress. The queuing-based consumer model might produce spurious duplicates on the server-side, and
-     * will re-deliver messages, possibly out-of-oder, in the case where clients have not deleted messages in a timely
-     * manner. The queueing-based consumer will however do a best-effort to deliver messages one time each and in
-     * the same order in which they were produced.
+     * @return the id of this shard.
+     */
+    String id();
+
+    /**
+     * A queuing consumer has its progress kept by the provider. Every message must be acked after it is processed;
+     * a message that is not acked in time is delivered again, possibly out of order. Delivery is at least once.
      *
-     * @return
+     * @return whether {@link #queuingConsumer()} is supported.
      */
     default boolean supportsQueuing() {
         return false;
     }
 
     /**
-     * If the {@link #supportsQueuing()} method returns true, then this method will return a
-     * {@link MessiQueuingConsumer}, otherwise an {@link UnsupportedOperationException} is thrown.
-     *
-     * @return
+     * @return a new queuing consumer.
+     * @throws UnsupportedOperationException if the provider has no queuing consumers
+     * @throws MessiClosedException          if the shard is closed
      */
     default MessiQueuingConsumer queuingConsumer() {
-        throw new UnsupportedOperationException();
+        throw new UnsupportedOperationException("The provider does not support queuing consumers");
     }
 
     /**
-     * Whether this consumer is a streaming-based consumer. A streaming-based consumer relies on the client to keep
-     * track of the position in the stream. Typically, clients will need to checkpoint their progress in the stream
-     * regularly in case of client failure. The streaming-based consumer guarantees at-least-once semantics, and this
-     * is the most scalable of the two consumer models as no messages need to be deleted. The steaming-based consumer
-     * will never produce out-of-order messages, the only way to see a message more than once is if the producer
-     * produced it more than once, or if the client asks for it more than once, typically something that can happen
-     * after recovery from checkpoint.
+     * A streaming consumer keeps its own position and reads the shard in order. The application stores checkpoints
+     * to resume after a restart. Delivery is at least once.
      *
-     * @return
+     * @return whether {@link #streamingConsumer(MessiCursor)} is supported.
      */
     default boolean supportsStreaming() {
         return false;
     }
 
     /**
-     * If the {@link #supportsStreaming()} ()} method returns true, then this method will return a
-     * {@link MessiStreamingConsumer}, otherwise an {@link UnsupportedOperationException} is thrown.
-     *
-     * @param initialPosition the initial position in the stream.
-     * @return a streaming consumer
+     * @param initialPosition where to start reading, from {@link #cursorOf()} or one of the cursor methods
+     * @return a new streaming consumer
+     * @throws UnsupportedOperationException     if the provider has no streaming consumers, or does not support the
+     *                                           kind of cursor
+     * @throws MessiNotCompatibleCursorException if the cursor is from another provider or shard
+     * @throws MessiNoSuchExternalIdException    if an external id cursor finds no message
+     * @throws MessiClosedException              if the shard is closed
      */
     default MessiStreamingConsumer streamingConsumer(MessiCursor initialPosition) {
-        throw new UnsupportedOperationException();
+        throw new UnsupportedOperationException("The provider does not support streaming consumers");
     }
 
     /**
-     * Create a new cursor builder. The builder can be used to tune where a consumer should be able to start reading
-     * messages from.
-     *
-     * @return the builder.
+     * @return a builder of cursors for this shard.
      */
     MessiCursor.Builder cursorOf();
 
     /**
-     * Create a new cursor from checkpoint.
-     *
-     * @return the cursor.
+     * @param checkpoint a string returned by {@link MessiCursor#checkpoint()} of a cursor of this shard, by this or
+     *                   an earlier version of the provider
+     * @return the cursor
+     * @throws IllegalArgumentException if the checkpoint is not valid
      */
     MessiCursor cursorOfCheckpoint(String checkpoint);
 
     /**
-     * Creates a cursor that points right before the provided message. This can typically be used for checkpointing.
-     *
-     * @param message
-     * @return
-     * @throws IllegalArgumentException if the message did not come from this stream or is otherwise not compatible
+     * @return a cursor positioned just before the message: reading from it returns the message first.
      */
     MessiCursor cursorAt(MessiMessage message);
 
     /**
-     * Creates a cursor that points right after the provided message. This can typically be used for checkpointing.
-     *
-     * @param message
-     * @return
-     * @throws IllegalArgumentException if the message did not come from this stream or is otherwise not compatible
+     * @return a cursor positioned just after the message: reading from it returns the message that follows it.
      */
     MessiCursor cursorAfter(MessiMessage message);
 
     /**
-     * Will return a cursor pointed at the last message in the stream, so that the next message returned will be the
-     * current last message in the stream. If the underlying technology does not support this kind of operation without
-     * potentially scanning all messages in the stream, this method may throw an
-     * {@link java.lang.UnsupportedOperationException} The last message in the stream is computed when this method is
-     * called, there is no guarantee that the same message will be the last message after returning from this method if
-     * more messages are produced.
-     *
-     * @return the current last message in the stream, or null if stream is empty.
-     * @throws MessiClosedException          if the producer was closed before or is closed during this call.
-     * @throws UnsupportedOperationException if the underlying technology does not support efficiently reading the last
-     *                                       message in the topic.
+     * @return the last message of the shard at the time of the call, or {@code null} if the shard is empty.
+     * @throws UnsupportedOperationException if the provider cannot read it without scanning the shard
+     */
+    default MessiMessage lastMessage() throws MessiClosedException {
+        throw new UnsupportedOperationException("The provider cannot read the last message");
+    }
+
+    /**
+     * @return {@link #cursorAt(MessiMessage)} of the last message at the time of the call, or {@code null} if the
+     * shard is empty.
+     * @throws UnsupportedOperationException if the provider cannot find the last message without scanning the shard
      */
     MessiCursor cursorAtLastMessage() throws MessiClosedException;
 
     /**
-     * Will return a cursor pointed after the last message in the stream, so that the next message returned will be the
-     * message that comes after the current last message in the stream. If the underlying technology does not support
-     * this kind of operation without potentially scanning all messages in the stream, this method may throw an
-     * {@link java.lang.UnsupportedOperationException}. The last message in the stream is computed when this method is
-     * called, there is no guarantee that the same message will be the last message after returning from this method if
-     * more messages are produced.
-     *
-     * @return the current last message in the stream
-     * @throws MessiClosedException          if the producer was closed before or is closed during this call.
-     * @throws UnsupportedOperationException if the underlying technology does not support efficiently reading the last
-     *                                       message in the topic.
+     * @return a cursor positioned after the last message at the time of the call; for an empty shard, a cursor at its
+     * beginning.
+     * @throws UnsupportedOperationException if the provider cannot find the last message without scanning the shard
      */
     MessiCursor cursorAfterLastMessage() throws MessiClosedException;
 
     /**
-     * Will return a cursor pointed after the last message in the stream, so that whenever this cursor is used, it will
-     * always point to the next message that will be produced. This is different from {@link #cursorAfterLastMessage()}
-     * in that it does not fix the cursor position when calling this method, but the next message to read is computed at
-     * the time the cursor is being used, not when it's created.
-     *
-     * @return the current last message in the stream
-     * @throws MessiClosedException          if the producer was closed before or is closed during this call.
-     * @throws UnsupportedOperationException if the underlying technology does not support efficiently reading the last
-     *                                       message in the topic.
+     * @return a cursor for "whatever is published after the cursor is used". Unlike
+     * {@link #cursorAfterLastMessage()}, the position is decided when a consumer is created from it.
      */
     MessiCursor cursorHead();
 
     /**
-     * Will return a cursor pointed at the oldest retained message in the stream and will vary with retention policy.
-     *
-     * @return a cursor pointed at the oldest retained message in the stream
-     * @throws MessiClosedException if the topic was closed before or is closed during this call.
+     * @return a cursor at the oldest retained message.
      */
     MessiCursor cursorAtTrimHorizon();
 
     /**
-     * Get the topic that this shard belongs to.
-     *
      * @return the topic that this shard belongs to.
      */
     MessiTopic topic();
 
+    boolean isClosed();
+
+    /**
+     * Close the consumers created through this shard.
+     */
     @Override
     void close();
 }

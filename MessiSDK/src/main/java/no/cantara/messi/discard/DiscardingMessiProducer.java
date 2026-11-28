@@ -1,16 +1,22 @@
 package no.cantara.messi.discard;
 
+import no.cantara.messi.api.MessiClosedException;
 import no.cantara.messi.api.MessiProducer;
 import no.cantara.messi.protos.MessiMessage;
+import no.cantara.messi.spi.MessiMessages;
 
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 
-class DiscardingMessiProducer implements MessiProducer {
+public class DiscardingMessiProducer implements MessiProducer {
 
-    final String topic;
+    private final String topic;
+    private final Consumer<DiscardingMessiProducer> closeAction;
+    private volatile boolean closed;
 
-    DiscardingMessiProducer(String topic) {
+    DiscardingMessiProducer(String topic, Consumer<DiscardingMessiProducer> closeAction) {
         this.topic = topic;
+        this.closeAction = closeAction;
     }
 
     @Override
@@ -19,22 +25,27 @@ class DiscardingMessiProducer implements MessiProducer {
     }
 
     @Override
-    public void publish(MessiMessage... messages) {
+    public void publish(MessiMessage... messages) throws MessiClosedException {
+        if (closed) {
+            throw new MessiClosedException("The producer is closed");
+        }
+        MessiMessages.requireNonNull(messages);
     }
-
-    static final CompletableFuture<Void> COMPLETED = CompletableFuture.completedFuture(null);
 
     @Override
     public CompletableFuture<Void> publishAsync(MessiMessage... messages) {
-        return COMPLETED;
+        publish(messages);
+        return CompletableFuture.completedFuture(null);
     }
 
     @Override
     public boolean isClosed() {
-        return false;
+        return closed;
     }
 
     @Override
     public void close() {
+        closed = true;
+        closeAction.accept(this);
     }
 }

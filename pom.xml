@@ -46,6 +46,7 @@
     <modules>
         <module>MessiBOM</module>
         <module>MessiSDK</module>
+        <module>MessiTCK</module>
         <module>MessiFilesystemProvider</module>
         <module>MessiS3Provider</module>
         <module>MessiGCSProvider</module>
@@ -127,6 +128,8 @@
                     <artifactId>maven-surefire-plugin</artifactId>
                     <version>3.6.1</version>
                     <configuration>
+                        <!-- A test that hangs fails the build instead of stalling it. -->
+                        <forkedProcessTimeoutInSeconds>900</forkedProcessTimeoutInSeconds>
                         <includes>
                             <include>**/*Test.java</include>
                             <include>**/*Tck.java</include>

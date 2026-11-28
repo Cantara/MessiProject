@@ -1,6 +1,9 @@
 package no.cantara.messi.api;
 
-public class MessiNotCompatibleCursorException extends RuntimeException {
+/**
+ * A cursor belongs to another provider or shard, or is of a kind that cannot be used for the operation.
+ */
+public class MessiNotCompatibleCursorException extends MessiException {
 
     public MessiNotCompatibleCursorException() {
     }
@@ -15,9 +18,5 @@ public class MessiNotCompatibleCursorException extends RuntimeException {
 
     public MessiNotCompatibleCursorException(Throwable cause) {
         super(cause);
-    }
-
-    public MessiNotCompatibleCursorException(String message, Throwable cause, boolean enableSuppression, boolean writableStackTrace) {
-        super(message, cause, enableSuppression, writableStackTrace);
     }
 }

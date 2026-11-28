@@ -12,8 +12,8 @@ public class MessiTimestampUtils {
 
     public static Timestamp toTimestamp(long epochMillis) {
         Timestamp timestamp = Timestamp.newBuilder()
-                .setSeconds(epochMillis / 1000)
-                .setNanos((int) ((epochMillis % 1000) * 1000000))
+                .setSeconds(Math.floorDiv(epochMillis, 1000))
+                .setNanos((int) (Math.floorMod(epochMillis, 1000) * 1_000_000))
                 .build();
         return timestamp;
     }

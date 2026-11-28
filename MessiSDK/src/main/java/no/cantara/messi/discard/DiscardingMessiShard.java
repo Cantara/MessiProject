@@ -3,15 +3,29 @@ package no.cantara.messi.discard;
 import no.cantara.messi.api.MessiClosedException;
 import no.cantara.messi.api.MessiCursor;
 import no.cantara.messi.api.MessiShard;
-import no.cantara.messi.memory.MemoryMessiCursor;
 import no.cantara.messi.protos.MessiMessage;
+
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 
 public class DiscardingMessiShard implements MessiShard {
 
-    final DiscardingMessiTopic topic;
+    private final DiscardingMessiTopic topic;
+    private final String id;
+    private final Consumer<DiscardingMessiShard> closeAction;
+    private final Set<AutoCloseable> consumers = ConcurrentHashMap.newKeySet();
+    private volatile boolean closed;
 
-    public DiscardingMessiShard(DiscardingMessiTopic topic) {
+    DiscardingMessiShard(DiscardingMessiTopic topic, String id, Consumer<DiscardingMessiShard> closeAction) {
         this.topic = topic;
+        this.id = id;
+        this.closeAction = closeAction;
+    }
+
+    @Override
+    public String id() {
+        return id;
     }
 
     @Override
@@ -20,8 +34,11 @@ public class DiscardingMessiShard implements MessiShard {
     }
 
     @Override
-    public DiscardingMessiQueuingConsumer queuingConsumer() {
-        return new DiscardingMessiQueuingConsumer(this);
+    public synchronized DiscardingMessiQueuingConsumer queuingConsumer() {
+        requireOpen();
+        DiscardingMessiQueuingConsumer consumer = new DiscardingMessiQueuingConsumer(this, consumers::remove);
+        consumers.add(consumer);
+        return consumer;
     }
 
     @Override
@@ -30,48 +47,56 @@ public class DiscardingMessiShard implements MessiShard {
     }
 
     @Override
-    public DiscardingMessiStreamingConsumer streamingConsumer(MessiCursor initialPosition) {
-        return new DiscardingMessiStreamingConsumer(this, topic.name());
+    public synchronized DiscardingMessiStreamingConsumer streamingConsumer(MessiCursor initialPosition) {
+        requireOpen();
+        DiscardingMessiStreamingConsumer consumer = new DiscardingMessiStreamingConsumer(this, consumers::remove);
+        consumers.add(consumer);
+        return consumer;
     }
 
     @Override
     public MessiCursor.Builder cursorOf() {
-        return null;
+        return new DiscardingMessiCursor.Builder();
     }
 
     @Override
     public MessiCursor cursorOfCheckpoint(String checkpoint) {
-        return null;
+        return cursorOf().checkpoint(checkpoint).build();
     }
 
     @Override
     public MessiCursor cursorAt(MessiMessage message) {
-        return null;
+        return new DiscardingMessiCursor();
     }
 
     @Override
     public MessiCursor cursorAfter(MessiMessage message) {
+        return new DiscardingMessiCursor();
+    }
+
+    @Override
+    public MessiMessage lastMessage() {
         return null;
     }
 
     @Override
-    public MessiCursor cursorAtLastMessage() throws MessiClosedException {
+    public MessiCursor cursorAtLastMessage() {
         return null;
     }
 
     @Override
-    public MessiCursor cursorAfterLastMessage() throws MessiClosedException {
-        return null;
+    public MessiCursor cursorAfterLastMessage() {
+        return new DiscardingMessiCursor();
     }
 
     @Override
-    public MemoryMessiCursor cursorHead() {
-        return null;
+    public MessiCursor cursorHead() {
+        return new DiscardingMessiCursor();
     }
 
     @Override
     public MessiCursor cursorAtTrimHorizon() {
-        return null;
+        return new DiscardingMessiCursor();
     }
 
     @Override
@@ -80,6 +105,30 @@ public class DiscardingMessiShard implements MessiShard {
     }
 
     @Override
-    public void close() {
+    public boolean isClosed() {
+        return closed;
+    }
+
+    @Override
+    public synchronized void close() {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        for (AutoCloseable consumer : consumers.toArray(new AutoCloseable[0])) {
+            if (consumer instanceof DiscardingMessiStreamingConsumer) {
+                ((DiscardingMessiStreamingConsumer) consumer).close();
+            } else {
+                ((DiscardingMessiQueuingConsumer) consumer).close();
+            }
+        }
+        consumers.clear();
+        closeAction.accept(this);
+    }
+
+    private void requireOpen() {
+        if (closed) {
+            throw new MessiClosedException("The shard is closed");
+        }
     }
 }

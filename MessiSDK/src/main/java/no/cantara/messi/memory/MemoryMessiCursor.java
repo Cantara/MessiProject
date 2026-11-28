@@ -11,50 +11,32 @@ import java.util.Objects;
 
 public class MemoryMessiCursor implements MessiCursor {
 
-    String shardId;
-    MessiCursorStartingPointType type;
-    Instant timestamp;
-    String sequenceNumber;
-
+    final String shardId;
+    final MessiCursorStartingPointType type;
+    final Instant timestamp;
+    final String sequenceNumber;
     /**
      * Need not exactly match an existing ulid-value.
      */
-    ULID.Value ulid;
-
-    String externalId;
-    Instant externalIdTimestamp;
-    Duration externalIdTimestampTolerance;
-
+    final ULID.Value ulid;
+    final String externalId;
+    final Instant externalIdTimestamp;
+    final Duration externalIdTimestampTolerance;
     /**
-     * Whether or not to include the element with ulid-value matching the lower-bound exactly.
+     * Whether the message at the position is read.
      */
-    boolean inclusive;
+    final boolean inclusive;
 
-    /**
-     * Traversal direction, true signifies forward.
-     */
-    final boolean forward;
-
-    MemoryMessiCursor(String shardId,
-                      MessiCursorStartingPointType type,
-                      Instant timestamp,
-                      String sequenceNumber,
-                      ULID.Value ulid,
-                      String externalId,
-                      Instant externalIdTimestamp,
-                      Duration externalIdTimestampTolerance,
-                      boolean inclusive,
-                      boolean forward) {
-        this.shardId = shardId;
-        this.type = type;
-        this.timestamp = timestamp;
-        this.sequenceNumber = sequenceNumber;
-        this.ulid = ulid;
-        this.externalId = externalId;
-        this.externalIdTimestamp = externalIdTimestamp;
-        this.externalIdTimestampTolerance = externalIdTimestampTolerance;
-        this.inclusive = inclusive;
-        this.forward = forward;
+    private MemoryMessiCursor(Builder builder) {
+        this.shardId = builder.shardId;
+        this.type = builder.type;
+        this.timestamp = builder.timestamp;
+        this.sequenceNumber = builder.sequenceNumber;
+        this.ulid = builder.ulid;
+        this.externalId = builder.externalId;
+        this.externalIdTimestamp = builder.externalIdTimestamp;
+        this.externalIdTimestampTolerance = builder.externalIdTimestampTolerance;
+        this.inclusive = builder.inclusive;
     }
 
     @Override
@@ -66,30 +48,29 @@ public class MemoryMessiCursor implements MessiCursor {
     }
 
     @Override
-    public int compareTo(MessiCursor _o) throws NullPointerException, MessiNotCompatibleCursorException {
-        Objects.requireNonNull(_o);
-        if (!getClass().equals(_o.getClass())) {
-            throw new MessiNotCompatibleCursorException(String.format("Cursor classes are not compatible. this.getClass(): %s, other.getClass(): %s", getClass(), _o.getClass()));
+    public int compareTo(MessiCursor other) throws NullPointerException, MessiNotCompatibleCursorException {
+        Objects.requireNonNull(other);
+        if (!(other instanceof MemoryMessiCursor)) {
+            throw new MessiNotCompatibleCursorException("Not a cursor of the memory provider: " + other);
         }
-        if (type != MessiCursorStartingPointType.AT_ULID || ulid == null) {
-            throw new MessiNotCompatibleCursorException(String.format("This cursor must have this.type=%s to be compared and this.ulid must be non-null.", MessiCursorStartingPointType.AT_ULID));
+        MemoryMessiCursor o = (MemoryMessiCursor) other;
+        if (type != MessiCursorStartingPointType.AT_ULID || o.type != MessiCursorStartingPointType.AT_ULID) {
+            throw new MessiNotCompatibleCursorException("Only cursors at a ULID can be compared");
         }
-        MemoryMessiCursor o = (MemoryMessiCursor) _o;
-        if (o.type != MessiCursorStartingPointType.AT_ULID || o.ulid == null) {
-            throw new MessiNotCompatibleCursorException(String.format("Other cursor must have other.type=%s to be compared and other.ulid must be non-null.", MessiCursorStartingPointType.AT_ULID));
+        if (shardId != null && o.shardId != null && !shardId.equals(o.shardId)) {
+            throw new MessiNotCompatibleCursorException("Cursors of different shards cannot be compared");
         }
         int comparison = ulid.compareTo(o.ulid);
         if (comparison != 0) {
             return comparison;
         }
-        if (inclusive == o.inclusive) {
-            return 0;
-        }
-        if (inclusive) {
-            return -1;
-        } else {
-            return 1;
-        }
+        // at a message is before after it
+        return inclusive == o.inclusive ? 0 : inclusive ? -1 : 1;
+    }
+
+    @Override
+    public String toString() {
+        return "MemoryMessiCursor{shardId=" + shardId + ", type=" + type + ", ulid=" + ulid + ", inclusive=" + inclusive + '}';
     }
 
     static class Builder implements MessiCursor.Builder {
@@ -103,7 +84,6 @@ public class MemoryMessiCursor implements MessiCursor {
         Instant externalIdTimestamp;
         Duration externalIdTimestampTolerance;
         boolean inclusive = false;
-        boolean forward = true;
 
         @Override
         public Builder shardId(String shardId) {
@@ -126,30 +106,30 @@ public class MemoryMessiCursor implements MessiCursor {
         @Override
         public Builder providerTimestamp(Instant timestamp) {
             this.type = MessiCursorStartingPointType.AT_PROVIDER_TIME;
-            this.timestamp = timestamp;
+            this.timestamp = Objects.requireNonNull(timestamp);
             return this;
         }
 
         @Override
         public Builder providerSequenceNumber(String sequenceNumber) {
             this.type = MessiCursorStartingPointType.AT_PROVIDER_SEQUENCE;
-            this.sequenceNumber = sequenceNumber;
+            this.sequenceNumber = Objects.requireNonNull(sequenceNumber);
             return this;
         }
 
         @Override
         public Builder ulid(ULID.Value ulid) {
             this.type = MessiCursorStartingPointType.AT_ULID;
-            this.ulid = ulid;
+            this.ulid = Objects.requireNonNull(ulid);
             return this;
         }
 
         @Override
         public Builder externalId(String externalId, Instant externalIdTimestamp, Duration externalIdTimestampTolerance) {
             this.type = MessiCursorStartingPointType.AT_EXTERNAL_ID;
-            this.externalId = externalId;
-            this.externalIdTimestamp = externalIdTimestamp;
-            this.externalIdTimestampTolerance = externalIdTimestampTolerance;
+            this.externalId = Objects.requireNonNull(externalId);
+            this.externalIdTimestamp = Objects.requireNonNull(externalIdTimestamp);
+            this.externalIdTimestampTolerance = Objects.requireNonNull(externalIdTimestampTolerance);
             return this;
         }
 
@@ -161,21 +141,21 @@ public class MemoryMessiCursor implements MessiCursor {
 
         @Override
         public Builder checkpoint(String checkpoint) {
-            this.type = MessiCursorStartingPointType.AT_ULID;
-            try {
-                String[] parts = checkpoint.split(":");
-                this.ulid = ULID.parseULID(parts[0]);
-                this.inclusive = Boolean.parseBoolean(parts[1]);
-                return this;
-            } catch (RuntimeException e) {
-                throw new IllegalArgumentException("checkpoint is not valid", e);
+            Objects.requireNonNull(checkpoint);
+            String[] parts = checkpoint.split(":", -1);
+            if (parts.length != 2 || !(parts[1].equals("true") || parts[1].equals("false"))) {
+                throw new IllegalArgumentException("checkpoint is not valid: " + checkpoint);
             }
+            this.type = MessiCursorStartingPointType.AT_ULID;
+            this.ulid = ULID.parseULID(parts[0]);
+            this.inclusive = Boolean.parseBoolean(parts[1]);
+            return this;
         }
 
         @Override
         public MemoryMessiCursor build() {
-            Objects.requireNonNull(type);
-            return new MemoryMessiCursor(shardId, type, timestamp, sequenceNumber, ulid, externalId, externalIdTimestamp, externalIdTimestampTolerance, inclusive, forward);
+            Objects.requireNonNull(type, "the cursor has no starting point");
+            return new MemoryMessiCursor(this);
         }
     }
 }

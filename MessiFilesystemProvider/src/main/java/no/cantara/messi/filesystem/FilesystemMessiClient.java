@@ -42,8 +42,7 @@ public class FilesystemMessiClient extends AvroMessiClient {
                 PROVIDER_TECHNOLOGY));
     }
 
-    @Override
-    public MessiMetadataClient metadata(String topic) {
+        public MessiMetadataClient metadata(String topic) {
         MessiTopic messiTopic = topicOf(topic);
         return messiTopic.metadata();
     }
