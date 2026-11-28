@@ -1,5 +1,7 @@
 package no.cantara.messi.avro;
 
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.Set;
 import no.cantara.messi.api.MessiClosedException;
 import no.cantara.messi.api.MessiException;
 import no.cantara.messi.api.MessiWriterConflictException;
@@ -56,6 +58,13 @@ final class AvroShardWriter {
     private static final String INVALID_SUFFIX = ".invalid";
     private static final String RESEAL_SUFFIX = ".reseal.tmp";
     private static final String LOCK_FILE = ".lock";
+    private static final long CLOSED_BEFORE = Long.MIN_VALUE;
+
+    /**
+     * The folders this process holds. A second channel on a lock file must never be opened: closing it would release
+     * the lock of the first (POSIX).
+     */
+    private static final Set<Path> HELD = ConcurrentHashMap.newKeySet();
 
     private final AvroMessiClient client;
     private final AvroShardLog log;
@@ -80,6 +89,7 @@ final class AvroShardWriter {
     private int flushing; // while someone flushes, publishing does not hold back: the flush has its own time limit
     private RuntimeException failure;
     private boolean failureReported;
+    private boolean leftBehind; // messages of a finished publish call are not in the store
 
     private static final class Window {
         final Path file;
@@ -124,28 +134,40 @@ final class AvroShardWriter {
     static AvroShardWriter start(AvroMessiClient client, String topic, String shardId) {
         Path folder = client.settings().localTempFolder()
                 .resolve(AvroLayout.topicFolder(topic)).resolve("shards").resolve(shardId);
-        FileChannel channel;
+        Path held;
         try {
             Files.createDirectories(folder);
-            channel = FileChannel.open(folder.resolve(LOCK_FILE), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+            held = folder.toRealPath();
         } catch (IOException e) {
             throw new MessiException("Cannot open the buffer folder " + folder + " of topic " + topic, e);
         }
+        if (!HELD.add(held)) {
+            throw inUse(folder, topic); // another client in this process
+        }
+        FileChannel channel;
         FileLock lock;
+        try {
+            channel = FileChannel.open(held.resolve(LOCK_FILE), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+        } catch (IOException e) {
+            HELD.remove(held);
+            throw new MessiException("Cannot open the buffer folder " + folder + " of topic " + topic, e);
+        }
         try {
             lock = channel.tryLock();
         } catch (OverlappingFileLockException e) {
-            lock = null; // another client in this process
+            HELD.remove(held);
+            throw inUse(folder, topic); // held by this process through another class loader: leave the channel open
         } catch (IOException e) {
             closeQuietly(channel);
+            HELD.remove(held);
             throw new MessiException("Cannot lock the buffer folder " + folder, e);
         }
         if (lock == null) {
             closeQuietly(channel);
-            throw new MessiWriterConflictException("The buffer folder " + folder + " of topic " + topic
-                    + " is in use: only one client may write a shard");
+            HELD.remove(held);
+            throw inUse(folder, topic);
         }
-        AvroShardWriter writer = new AvroShardWriter(client, topic, shardId, folder, channel, lock);
+        AvroShardWriter writer = new AvroShardWriter(client, topic, shardId, held, channel, lock);
         try {
             writer.appendLock.lock();
             try {
@@ -161,6 +183,11 @@ final class AvroShardWriter {
             writer.release();
             throw e;
         }
+    }
+
+    private static MessiWriterConflictException inUse(Path folder, String topic) {
+        return new MessiWriterConflictException("The buffer folder " + folder + " of topic " + topic
+                + " is in use: only one client may write a shard");
     }
 
     String topic() {
@@ -295,8 +322,10 @@ final class AvroShardWriter {
                 enqueue(new Sealed(sealed, window.collector.segment()));
             }
         } catch (IOException | RuntimeException e) {
+            leaveBehind(window);
             fail(new MessiException("Sealing a window of topic " + topic + " failed", e));
         } catch (Error e) {
+            leaveBehind(window);
             fail(new MessiException("Sealing a window of topic " + topic + " failed", e));
             throw e;
         }
@@ -335,6 +364,7 @@ final class AvroShardWriter {
             Thread.currentThread().interrupt();
         }
         if (failure instanceof MessiWriterConflictException) {
+            leftBehind = true;
             invalidate(sealed.file());
             return;
         }
@@ -399,12 +429,24 @@ final class AvroShardWriter {
     // ---- flush and close
 
     /**
-     * Seal the open window and wait until every sealed window is uploaded.
+     * Seal the open window and wait until it and the windows sealed before it are uploaded.
      *
      * @throws MessiException if the writer failed or the time ran out
      */
     void flush() {
         long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(settings.closeTimeoutSeconds());
+        long last = sealForFlush(false);
+        if (last != CLOSED_BEFORE) {
+            awaitUploads(end, last);
+        }
+        throwIfFailed();
+    }
+
+    /**
+     * @param closing take no further appends
+     * @return the last segment to wait for, or {@code CLOSED_BEFORE}
+     */
+    private long sealForFlush(boolean closing) {
         synchronized (this) {
             flushing++;
             notifyAll(); // a publisher waiting for room lets go of the append lock
@@ -412,28 +454,29 @@ final class AvroShardWriter {
         try {
             appendLock.lock();
             try {
-                throwIfFailed();
                 if (closed) {
-                    return;
+                    throwIfFailed();
+                    return CLOSED_BEFORE;
                 }
-                if (current != null) {
+                closed = closing;
+                if (!failed() && current != null && !current.torn) {
                     sealOrFail();
                 }
+                throwIfFailed();
+                return tail.segment();
             } finally {
                 appendLock.unlock();
             }
-            awaitUploads(end);
         } finally {
             synchronized (this) {
                 flushing--;
             }
         }
-        throwIfFailed();
     }
 
-    private void awaitUploads(long end) {
+    private void awaitUploads(long end, long last) {
         synchronized (this) {
-            while ((uploading || !pending.isEmpty()) && failure == null) {
+            while (!pending.isEmpty() && pending.peekFirst().segment() <= last && failure == null) {
                 long left = end - System.nanoTime();
                 if (left <= 0) {
                     throw new MessiException("Waiting for the uploads of topic " + topic + " timed out; the windows not"
@@ -471,7 +514,7 @@ final class AvroShardWriter {
         appendLock.lock();
         try {
             synchronized (this) {
-                return !pending.isEmpty() || (current != null && current.collector.count() > 0);
+                return leftBehind || !pending.isEmpty() || (current != null && current.collector.count() > 0);
             }
         } finally {
             appendLock.unlock();
@@ -479,33 +522,47 @@ final class AvroShardWriter {
     }
 
     /**
-     * Upload what is buffered and release the folder.
+     * Upload what is buffered and release the folder. Publishing is refused from the start of the call.
      *
      * @throws MessiException if not everything was uploaded; what was not stays on disk
      */
     void close() {
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(settings.closeTimeoutSeconds());
+        boolean reportedBefore;
+        synchronized (this) {
+            reportedBefore = failureReported;
+        }
         MessiException problem = null;
         try {
-            flushForClose();
+            long last = sealForFlush(true);
+            if (last == CLOSED_BEFORE) {
+                return;
+            }
+            awaitUploads(end, last);
+            throwIfFailed();
         } catch (MessiException e) {
-            problem = e;
+            if (!reportedBefore || hasUnuploaded()) {
+                problem = e;
+            }
             if (!failed()) {
                 fail(e); // timed out or interrupted: no further upload starts
             }
         }
         appendLock.lock();
         try {
-            if (!closed) {
-                closed = true;
-                abandonOpenWindow();
-                release();
-            }
+            closed = true;
+            abandonOpenWindow();
+            release();
         } finally {
             appendLock.unlock();
         }
         if (problem != null) {
             throw problem;
         }
+    }
+
+    private synchronized void leaveBehind(Window window) {
+        leftBehind |= window.collector.count() > 0;
     }
 
     /**
@@ -520,6 +577,7 @@ final class AvroShardWriter {
         if (window.timer != null) {
             window.timer.cancel(false);
         }
+        leaveBehind(window);
         boolean conflict;
         synchronized (this) {
             conflict = failure instanceof MessiWriterConflictException;
@@ -553,6 +611,7 @@ final class AvroShardWriter {
             LOG.warn("Releasing the lock of {} failed", folder, e);
         }
         closeQuietly(lockChannel);
+        HELD.remove(folder);
     }
 
     // ---- failure
@@ -576,6 +635,7 @@ final class AvroShardWriter {
             if (first) {
                 failure = cause;
                 if (cause instanceof MessiWriterConflictException) {
+                    leftBehind |= !pending.isEmpty();
                     pending.forEach(sealed -> invalidate(sealed.file()));
                     pending.clear();
                 }
@@ -645,6 +705,10 @@ final class AvroShardWriter {
      */
     private boolean recover(Path file, boolean sealed) throws IOException {
         AvroSegments.Leftover leftover = AvroSegments.readLeftover(file);
+        if (sealed && (leftover == null || leftover.messages().size() < leftover.sealed())) {
+            // it was whole on disk before it got its name: never upload a part of it, and never remove it
+            throw new MessiException("The sealed window " + file + " is damaged and is kept; move it away to go on");
+        }
         if (leftover == null || leftover.messages().isEmpty()) {
             Files.delete(file); // nothing was appended, or nothing of it reached the disk
             return true;

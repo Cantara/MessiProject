@@ -1,5 +1,8 @@
 package no.cantara.messi.avro;
 
+import java.io.FilterInputStream;
+import java.io.EOFException;
+import java.io.BufferedInputStream;
 import de.huxhorn.sulky.ulid.ULID;
 import no.cantara.messi.api.MessiULIDUtils;
 import no.cantara.messi.protos.MessiMessage;
@@ -294,19 +297,25 @@ final class AvroSegments {
      * Read a window file left on disk, keeping every complete block. Avro reads a block whole and checks the marker
      * after it before it returns the block's records, so a block cut short by a crash is left out.
      *
-     * @return the leftover, or null if not even its header is whole, so nothing was appended
+     * @return the leftover, or null if not even its header was written, so nothing was appended
+     * @throws IOException if the file could not be read, or its header is whole but cannot be understood, as with a
+     *                     codec whose library is missing: the file may hold messages and is to be kept
      */
     static Leftover readLeftover(Path path) throws IOException {
-        try (InputStream in = Files.newInputStream(path)) {
+        try (FailureNoting in = new FailureNoting(Files.newInputStream(path))) {
             DataFileStream<GenericRecord> file;
             try {
                 file = new DataFileStream<>(in, datumReader());
             } catch (IOException | RuntimeException e) {
-                return null;
+                in.rethrow();
+                if (isCutShort(e) || isBlank(path)) {
+                    return null;
+                }
+                throw new IOException("The window " + path + " cannot be read and is kept: " + e.getMessage(), e);
             }
             try (file) {
                 if (file.getMeta(SEGMENT) == null || file.getMeta(PREVIOUS_ULID) == null) {
-                    return null;
+                    throw new IOException("Not a window of this format, kept: " + path);
                 }
                 List<MessiMessage> messages = new ArrayList<>();
                 try {
@@ -317,12 +326,73 @@ final class AvroSegments {
                     // A torn or damaged block ends what can be kept. Not only AvroRuntimeException: a file cut between
                     // a block's record count and its size makes hasNext() true and next() throw anything.
                 }
+                in.rethrow(); // a failing disk is not a torn block
                 Tail previous = new Tail(Long.parseLong(meta(file, SEGMENT)) - 1,
                         ULID.parseULID(meta(file, PREVIOUS_ULID)),
                         Long.parseLong(meta(file, PREVIOUS_SEQUENCE)),
                         Long.parseLong(meta(file, PREVIOUS_LATE)));
                 return new Leftover(meta(file, STORE), Long.parseLong(meta(file, SEGMENT)), previous, messages,
                         Long.parseLong(meta(file, COUNT)));
+            }
+        }
+    }
+
+    private static boolean isCutShort(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof EOFException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Empty, or only zeros, as a machine crash can leave a file whose content never reached the disk.
+     */
+    private static boolean isBlank(Path path) throws IOException {
+        try (InputStream in = new BufferedInputStream(Files.newInputStream(path))) {
+            for (int b = in.read(); b >= 0; b = in.read()) {
+                if (b != 0) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    /**
+     * Remembers a failure to read, which Avro would otherwise not tell apart from content it cannot parse.
+     */
+    private static final class FailureNoting extends FilterInputStream {
+        private IOException failure;
+
+        private FailureNoting(InputStream in) {
+            super(in);
+        }
+
+        @Override
+        public int read() throws IOException {
+            try {
+                return super.read();
+            } catch (IOException e) {
+                failure = e;
+                throw e;
+            }
+        }
+
+        @Override
+        public int read(byte[] bytes, int offset, int length) throws IOException {
+            try {
+                return super.read(bytes, offset, length);
+            } catch (IOException e) {
+                failure = e;
+                throw e;
+            }
+        }
+
+        void rethrow() throws IOException {
+            if (failure != null) {
+                throw failure;
             }
         }
     }

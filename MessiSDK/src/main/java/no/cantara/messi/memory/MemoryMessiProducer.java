@@ -1,6 +1,7 @@
 package no.cantara.messi.memory;
 
 import no.cantara.messi.api.MessiClosedException;
+import no.cantara.messi.api.MessiException;
 import no.cantara.messi.api.MessiProducer;
 import no.cantara.messi.protos.MessiMessage;
 import no.cantara.messi.spi.MessiMessages;
@@ -31,6 +32,12 @@ public class MemoryMessiProducer implements MessiProducer {
     @Override
     public void publish(MessiMessage... messages) throws MessiClosedException {
         requireOpen();
+        try {
+            async.awaitSubmitted();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new MessiException("Interrupted while waiting for publishAsync", e);
+        }
         write(messages);
     }
 

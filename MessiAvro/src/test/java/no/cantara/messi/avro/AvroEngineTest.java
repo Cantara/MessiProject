@@ -16,6 +16,8 @@ import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 import java.io.IOException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -560,5 +562,99 @@ public class AvroEngineTest {
         assertTrue(Files.exists(copy), "left as it is");
         assertNull(shardOf(elsewhere).lastMessage());
         store = first;
+    }
+
+    @Test
+    public void thatEveryProducerLearnsThatAnotherWriterLeftItsMessagesOut() {
+        AvroMessiClient client = client("a");
+        MessiProducer first = client.topicOf(TOPIC).producer();
+        MessiProducer second = client.topicOf(TOPIC).producer();
+        first.publish(message("a"));
+        MessiProducer other = client("b").topicOf(TOPIC).producer();
+        other.publish(message("theirs"));
+        other.close();
+        assertThrows(MessiWriterConflictException.class, second::close);
+        assertThrows(MessiWriterConflictException.class, first::close);
+    }
+
+    @Test
+    public void thatAWindowWithAnUnknownCodecIsKept() throws Exception {
+        Settings settings = new Settings();
+        settings.attempts = 1;
+        store.beforeCreate = key -> {
+            throw new IOException("store down");
+        };
+        MessiProducer producer = client("a", settings).topicOf(TOPIC).producer();
+        producer.publish(message("a"));
+        assertThrows(MessiException.class, producer::close);
+        store.beforeCreate = key -> {
+        };
+        Path window = buffered("a").get(0);
+        byte[] original = Files.readAllBytes(window);
+        String header = new String(original, StandardCharsets.ISO_8859_1);
+        assertTrue(header.contains("avro.codec"), "the header names its codec");
+        byte[] unknown = header.replaceFirst("null", "nonn").getBytes(StandardCharsets.ISO_8859_1);
+        Files.write(window, unknown);
+
+        assertThrows(MessiException.class, () -> client("a", settings).topicOf(TOPIC).producer());
+        assertEquals(Files.readAllBytes(window), unknown, "kept as it is");
+        Files.write(window, original);
+        client("a", settings).topicOf(TOPIC).producer().close();
+        assertEquals(store.segments().size(), 1);
+    }
+
+    @Test
+    public void thatClosingTheClientWaitsForAProducerThatAnotherThreadCloses() throws Exception {
+        CountDownLatch uploading = new CountDownLatch(1);
+        store.beforeCreate = key -> {
+            uploading.countDown();
+            try {
+                Thread.sleep(500);
+            } catch (InterruptedException e) {
+                throw new IOException(e);
+            }
+        };
+        AvroMessiClient client = client("a");
+        MessiProducer producer = client.topicOf(TOPIC).producer();
+        producer.publish(message("a"));
+        Thread closing = new Thread(producer::close);
+        closing.start();
+        assertTrue(uploading.await(10, TimeUnit.SECONDS));
+        client.close();
+        assertEquals(store.segments().size(), 1, "the upload was finished when close returned");
+        closing.join();
+    }
+
+    @Test
+    public void thatClosingOneProducerDoesNotWaitForLaterWindows() throws Exception {
+        Settings settings = new Settings();
+        settings.maxBytes = 1;
+        settings.closeTimeout = 3;
+        store.beforeCreate = key -> {
+            try {
+                Thread.sleep(50);
+            } catch (InterruptedException e) {
+                throw new IOException(e);
+            }
+        };
+        AvroMessiClient client = client("a", settings);
+        MessiProducer closing = client.topicOf(TOPIC).producer();
+        MessiProducer busy = client.topicOf(TOPIC).producer();
+        closing.publish(message("a"));
+        AtomicBoolean stop = new AtomicBoolean();
+        Thread publisher = new Thread(() -> {
+            while (!stop.get()) {
+                busy.publish(message("b"));
+            }
+        });
+        publisher.start();
+        try {
+            Thread.sleep(200);
+            closing.close();
+        } finally {
+            stop.set(true);
+            publisher.join();
+            busy.close();
+        }
     }
 }
