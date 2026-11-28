@@ -34,7 +34,7 @@ import java.util.function.Consumer;
  * times and with the same ULID. Because an answer can be lost after Kinesis stored a record, a message can arrive
  * twice.
  * <p>
- * A message without a partition key goes to the shard of hash key 0, the first one.
+ * The shard of a message is that of its partition key, see {@link KinesisSlice}; one without a key goes to shard 0.
  */
 public class KinesisMessiProducer implements MessiProducer {
 
@@ -75,6 +75,12 @@ public class KinesisMessiProducer implements MessiProducer {
     public void publish(MessiMessage... messages) throws MessiClosedException {
         requireOpen();
         MessiMessages.requireNonNull(messages);
+        try {
+            async.awaitSubmitted();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new MessiException("Interrupted while waiting for publishAsync", e);
+        }
         send(messages);
     }
 
@@ -154,13 +160,13 @@ public class KinesisMessiProducer implements MessiProducer {
                 throw new IllegalArgumentException("A message of " + size + " bytes is larger than Kinesis takes ("
                         + MAX_RECORD_BYTES + "), external id: " + message.getExternalId());
             }
-            PutRecordsRequestEntry.Builder entry = PutRecordsRequestEntry.builder()
+            String partitionKey = KinesisSlice.keyOf(message);
+            PutRecordsRequestEntry entry = PutRecordsRequestEntry.builder()
                     .partitionKey(key)
-                    .data(SdkBytes.fromByteArrayUnsafe(data));
-            if (!message.hasPartitionKey()) {
-                entry.explicitHashKey("0");
-            }
-            outgoing.add(new Outgoing(identified, entry.build(), message.hasPartitionKey() ? "k" + key : "", size));
+                    .explicitHashKey(KinesisSlice.of(partitionKey, stream.shardCount()).hashKey(partitionKey).toString())
+                    .data(SdkBytes.fromByteArrayUnsafe(data))
+                    .build();
+            outgoing.add(new Outgoing(identified, entry, message.hasPartitionKey() ? "k" + key : "", size));
         }
         return outgoing;
     }

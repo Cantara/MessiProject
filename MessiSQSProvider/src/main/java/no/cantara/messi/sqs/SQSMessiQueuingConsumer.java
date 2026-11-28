@@ -1,5 +1,8 @@
 package no.cantara.messi.sqs;
 
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.Set;
 import com.google.protobuf.InvalidProtocolBufferException;
 import no.cantara.messi.api.MessiClosedException;
 import no.cantara.messi.api.MessiException;
@@ -23,8 +26,9 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
- * Receives one message at a time, on a thread of its own, so that closing and interrupting work while a long poll is
- * under way. A message that arrives for a receive that was given up is made visible again at once.
+ * Receives one message at a time, on another thread than the caller's, so that closing and interrupting work while a
+ * long poll is under way. {@code receive} has a thread of its own for each call, so that it keeps its timeout while a
+ * {@code receiveAsync} waits. A message that arrives for a receive that was given up is made visible again at once.
  * <p>
  * A body that is not a Messi message is not delivered and not deleted: SQS offers it again until the redrive policy of
  * the queue moves it to the dead-letter queue.
@@ -35,6 +39,7 @@ public class SQSMessiQueuingConsumer implements MessiQueuingConsumer {
 
     private static final long SHORT_POLL_PAUSE_MILLIS = 100;
     private static final long ROUNDING_NANOS = TimeUnit.MILLISECONDS.toNanos(50);
+    private static final long LONGEST_WAIT_NANOS = TimeUnit.DAYS.toNanos(1); // of one calculation, to not overflow
 
     private final SqsClient sqs;
     private final String queueUrl;
@@ -42,6 +47,8 @@ public class SQSMessiQueuingConsumer implements MessiQueuingConsumer {
     private final SQSMessiSettings settings;
     private final Consumer<SQSMessiQueuingConsumer> onClose;
     private final MessiSerialExecutor receiver;
+    private final Set<CompletableFuture<Received>> waiting = ConcurrentHashMap.newKeySet(); // of receive
+    private final Set<CompletableFuture<Void>> polls = ConcurrentHashMap.newKeySet(); // of receive, until they end
     private volatile boolean closed;
 
     SQSMessiQueuingConsumer(SqsClient sqs, String queueUrl, SQSMessiShard shard, SQSMessiSettings settings,
@@ -66,7 +73,7 @@ public class SQSMessiQueuingConsumer implements MessiQueuingConsumer {
     public MessiQueuingMessageHandle receive(int timeout, TimeUnit unit) throws InterruptedException, MessiClosedException {
         requireOpen();
         long deadline = System.nanoTime() + unit.toNanos(Math.max(0, timeout)); // compared by difference: may wrap
-        CompletableFuture<Received> future = receiver.submit(stop -> poll(deadline, stop), this::giveBack);
+        CompletableFuture<Received> future = pollFor(deadline);
         try {
             Received received = future.get();
             return received == null ? null : new Handle(received);
@@ -84,6 +91,33 @@ public class SQSMessiQueuingConsumer implements MessiQueuingConsumer {
             }
             throw new MessiException("Receiving from " + queueUrl + " failed", e.getCause());
         }
+    }
+
+    private CompletableFuture<Received> pollFor(long deadline) {
+        CompletableFuture<Received> future = new CompletableFuture<>();
+        CompletableFuture<Void> ended = new CompletableFuture<>();
+        waiting.add(future);
+        polls.add(ended);
+        if (closed) {
+            future.completeExceptionally(new MessiClosedException("The consumer of topic " + topic() + " was closed"));
+        }
+        shard.topic().client().receive(() -> {
+            try {
+                if (!future.isDone()) {
+                    Received received = poll(deadline, future::isDone);
+                    if (!future.complete(received) && received != null) {
+                        giveBack(received);
+                    }
+                }
+            } catch (Throwable t) {
+                future.completeExceptionally(t);
+            } finally {
+                waiting.remove(future);
+                polls.remove(ended);
+                ended.complete(null);
+            }
+        });
+        return future;
     }
 
     @Override
@@ -126,7 +160,8 @@ public class SQSMessiQueuingConsumer implements MessiQueuingConsumer {
      * with short polls.
      */
     private int waitSeconds(long remainingNanos) {
-        long seconds = TimeUnit.NANOSECONDS.toSeconds(Math.max(0, remainingNanos) + ROUNDING_NANOS);
+        long seconds = TimeUnit.NANOSECONDS.toSeconds(
+                Math.max(0, Math.min(remainingNanos, LONGEST_WAIT_NANOS)) + ROUNDING_NANOS);
         return (int) Math.min(settings.longPollSeconds(), seconds);
     }
 
@@ -178,12 +213,30 @@ public class SQSMessiQueuingConsumer implements MessiQueuingConsumer {
     }
 
     /**
-     * Waits a few seconds for a long poll under way to end.
+     * Fail what waits for a message and start no new long poll, without waiting for those under way.
+     */
+    void beginClose() {
+        closed = true;
+        waiting.forEach(future -> future.completeExceptionally(
+                new MessiClosedException("The consumer of topic " + topic() + " was closed")));
+        receiver.cancel();
+    }
+
+    /**
+     * Waits for the long polls under way, so that a message one of them gets is given back and not left hidden.
      */
     @Override
     public void close() {
-        closed = true;
-        receiver.cancelAndClose();
+        beginClose();
+        long patience = settings.longPollSeconds() + 10L;
+        receiver.cancelAndClose(patience, TimeUnit.SECONDS);
+        try {
+            CompletableFuture.allOf(polls.toArray(new CompletableFuture<?>[0])).get(patience, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException | TimeoutException e) {
+            log.warn("A long poll of {} did not end in time", queueUrl, e);
+        }
         onClose.accept(this);
     }
 

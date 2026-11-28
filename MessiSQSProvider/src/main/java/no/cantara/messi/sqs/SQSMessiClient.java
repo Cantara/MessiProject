@@ -1,5 +1,7 @@
 package no.cantara.messi.sqs;
 
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.Set;
 import no.cantara.messi.api.MessiClient;
 import no.cantara.messi.api.MessiClosedException;
 import software.amazon.awssdk.services.sqs.SqsClient;
@@ -24,6 +26,8 @@ public class SQSMessiClient implements MessiClient {
     private final Map<String, SQSMessiTopic> topics = new HashMap<>();
     private final Map<String, SQSQueue> queues = new HashMap<>();
     private final ExecutorService acknowledgements;
+    private final Set<CompletableFuture<Void>> unacknowledged = ConcurrentHashMap.newKeySet();
+    private final ExecutorService receives;
     private volatile boolean closed;
     private volatile boolean released; // the SQS client is gone
 
@@ -39,6 +43,19 @@ public class SQSMessiClient implements MessiClient {
             thread.setDaemon(true);
             return thread;
         });
+        this.receives = Executors.newCachedThreadPool(task -> {
+            Thread thread = new Thread(task, "messi-sqs-receive-" + threads.incrementAndGet());
+            thread.setDaemon(true);
+            return thread;
+        });
+    }
+
+    void receive(Runnable poll) {
+        try {
+            receives.execute(poll);
+        } catch (RejectedExecutionException e) {
+            throw new MessiClosedException("The client is closed");
+        }
     }
 
     @Override
@@ -71,11 +88,22 @@ public class SQSMessiClient implements MessiClient {
     }
 
     CompletableFuture<Void> async(Runnable task) {
+        CompletableFuture<Void> future = new CompletableFuture<>();
+        unacknowledged.add(future);
+        future.whenComplete((v, t) -> unacknowledged.remove(future));
         try {
-            return CompletableFuture.runAsync(task, acknowledgements);
+            acknowledgements.execute(() -> {
+                try {
+                    task.run();
+                    future.complete(null);
+                } catch (Throwable t) {
+                    future.completeExceptionally(t);
+                }
+            });
         } catch (RejectedExecutionException e) {
-            return CompletableFuture.failedFuture(new MessiClosedException("The client is closed"));
+            future.completeExceptionally(new MessiClosedException("The client is closed"));
         }
+        return future;
     }
 
     @Override
@@ -94,15 +122,21 @@ public class SQSMessiClient implements MessiClient {
             toClose = new HashMap<>(topics);
             topics.clear();
         }
+        toClose.values().forEach(SQSMessiTopic::beginClose); // so that long polls are waited for together
         toClose.values().forEach(SQSMessiTopic::close);
+        receives.shutdown();
         acknowledgements.shutdown(); // those already asked for are done before the client goes
         try {
             if (!acknowledgements.awaitTermination(30, TimeUnit.SECONDS)) {
                 acknowledgements.shutdownNow();
             }
         } catch (InterruptedException e) {
+            acknowledgements.shutdownNow();
             Thread.currentThread().interrupt();
         }
+        // those that did not get their turn must not be waited for for ever
+        unacknowledged.forEach(future -> future.completeExceptionally(
+                new MessiClosedException("The client closed before the message was acknowledged")));
         released = true;
         sqs.close();
     }

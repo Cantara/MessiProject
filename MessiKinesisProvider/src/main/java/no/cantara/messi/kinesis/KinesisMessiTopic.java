@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.IntStream;
 
 /**
  * A handle on the stream of a topic.
@@ -49,7 +50,7 @@ public class KinesisMessiTopic implements MessiTopic {
     @Override
     public List<String> shards() {
         requireOpen();
-        return stream().lineages();
+        return IntStream.range(0, stream().shardCount()).mapToObj(Integer::toString).toList();
     }
 
     @Override
@@ -57,10 +58,11 @@ public class KinesisMessiTopic implements MessiTopic {
         requireOpen();
         KinesisMessiShard shard = shards.get(shardId);
         if (shard == null || shard.isClosed()) {
-            if (!stream().hasExisted(shardId)) {
+            KinesisSlice slice = stream().sliceOf(shardId);
+            if (slice == null) {
                 throw new IllegalArgumentException(String.format("Topic %s has no shard %s", name, shardId));
             }
-            shard = new KinesisMessiShard(this, shardId);
+            shard = new KinesisMessiShard(this, slice);
             shards.put(shardId, shard);
         }
         return shard;

@@ -14,23 +14,30 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * One lineage of Kinesis shards. Kinesis cannot say what its last record is, so there is no last message.
+ * A fixed part of the hash key space of the stream of a topic, see {@link KinesisSlice}. Kinesis cannot say what its
+ * last record is, so there is no last message.
  */
 public class KinesisMessiShard implements MessiShard {
 
     private final KinesisMessiTopic topic;
     private final String id;
+    private final KinesisSlice slice;
     private final Set<KinesisMessiStreamingConsumer> consumers = ConcurrentHashMap.newKeySet();
     private volatile boolean closed;
 
-    KinesisMessiShard(KinesisMessiTopic topic, String id) {
+    KinesisMessiShard(KinesisMessiTopic topic, KinesisSlice slice) {
         this.topic = topic;
-        this.id = id;
+        this.slice = slice;
+        this.id = Integer.toString(slice.index());
     }
 
     @Override
     public String id() {
         return id;
+    }
+
+    KinesisSlice slice() {
+        return slice;
     }
 
     @Override
@@ -72,8 +79,9 @@ public class KinesisMessiShard implements MessiShard {
         if (!KinesisReader.TECHNOLOGY.equals(provider.getTechnology()) || !provider.hasShardId() || !provider.hasSequenceNumber()) {
             throw new IllegalArgumentException("The message was not received from Kinesis");
         }
-        // whether the Kinesis shard belongs to this lineage is checked when the cursor is used
-        return KinesisMessiCursor.ofMessage(id, provider.getShardId(), provider.getSequenceNumber(), inclusive);
+        // whether the Kinesis shard holds records of this shard is checked when the cursor is used
+        return KinesisMessiCursor.ofMessage(id, provider.getShardId(), provider.getSequenceNumber(), inclusive,
+                provider.getPublishedTimestamp());
     }
 
     @Override

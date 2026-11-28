@@ -18,10 +18,11 @@ import java.util.Objects;
 import java.util.TreeMap;
 
 /**
- * A cursor of a Kinesis shard of Messi. A cursor of messages, and the position of a consumer, hold a position in each
- * Kinesis shard that is being read; there is more than one after a split.
+ * A cursor of a shard of Messi on Kinesis. A cursor of messages, and the position of a consumer, hold a position in
+ * each Kinesis shard that is being read; there is more than one where Kinesis shards have been split.
  * <p>
- * Checkpoint: {@code {"shard":"shardId-000000000000","positions":{"shardId-000000000000":"after:495..."}}}
+ * Checkpoint: {@code {"shard":"0","positions":{"shardId-000000000000":"after:495..."}}}. The cursor of a message also
+ * holds when the message arrived: {@code "time":1790000000000}.
  */
 public class KinesisMessiCursor implements MessiCursor {
 
@@ -41,9 +42,9 @@ public class KinesisMessiCursor implements MessiCursor {
      */
     final Map<String, KinesisPosition> positions;
     /**
-     * The positions come from one message, not from a consumer.
+     * When the positions come from one message rather than from a consumer: the time it arrived. Else 0.
      */
-    final boolean ofMessage;
+    final long messageTime;
 
     private KinesisMessiCursor(Builder builder) {
         this.shardId = builder.shardId;
@@ -56,14 +57,14 @@ public class KinesisMessiCursor implements MessiCursor {
         this.externalIdTimestampTolerance = builder.externalIdTimestampTolerance;
         this.inclusive = builder.inclusive;
         this.positions = builder.positions;
-        this.ofMessage = builder.ofMessage;
+        this.messageTime = builder.messageTime;
     }
 
     KinesisMessiCursor(String shardId, Map<String, KinesisPosition> positions) {
-        this(shardId, positions, false);
+        this(shardId, positions, 0);
     }
 
-    private KinesisMessiCursor(String shardId, Map<String, KinesisPosition> positions, boolean ofMessage) {
+    private KinesisMessiCursor(String shardId, Map<String, KinesisPosition> positions, long messageTime) {
         this.shardId = shardId;
         this.type = MessiCursorStartingPointType.AT_PROVIDER_SEQUENCE;
         this.timestamp = null;
@@ -74,47 +75,55 @@ public class KinesisMessiCursor implements MessiCursor {
         this.externalIdTimestampTolerance = null;
         this.inclusive = false;
         this.positions = new TreeMap<>(positions);
-        this.ofMessage = ofMessage;
+        this.messageTime = messageTime;
     }
 
     /**
-     * A cursor at one message: the Kinesis shard it is in, and its sequence number.
+     * A cursor at one message: the Kinesis shard it is in, its sequence number and when it arrived.
      */
-    static KinesisMessiCursor ofMessage(String lineage, String kinesisShardId, String sequenceNumber, boolean inclusive) {
-        return new KinesisMessiCursor(lineage, Map.of(kinesisShardId, KinesisPosition.at(sequenceNumber, inclusive)), true);
+    static KinesisMessiCursor ofMessage(String shardId, String kinesisShardId, String sequenceNumber, boolean inclusive,
+                                        long arrival) {
+        return new KinesisMessiCursor(shardId, Map.of(kinesisShardId, KinesisPosition.at(sequenceNumber, inclusive)),
+                Math.max(1, arrival));
     }
 
     @Override
     public String checkpoint() {
-        Map<String, KinesisPosition> stored = positions;
-        if (stored == null && type == MessiCursorStartingPointType.AT_PROVIDER_SEQUENCE) {
-            stored = Map.of(shardId, KinesisPosition.at(sequenceNumber, inclusive));
-        }
-        if (stored == null) {
-            throw new IllegalStateException("Only cursors of messages and positions of consumers can be checkpointed");
-        }
         ObjectNode node = mapper.createObjectNode();
         node.put("shard", shardId);
-        if (ofMessage) {
-            node.put("message", true);
+        if (positions == null) {
+            if (type != MessiCursorStartingPointType.AT_PROVIDER_SEQUENCE) {
+                throw new IllegalStateException("Only cursors of messages and positions of consumers can be checkpointed");
+            }
+            node.put("sequence", sequenceNumber);
+            node.put("inclusive", inclusive);
+            return node.toString();
+        }
+        if (messageTime > 0) {
+            node.put("time", messageTime);
         }
         ObjectNode encoded = node.putObject("positions");
-        stored.forEach((shard, position) -> encoded.put(shard, position.encode()));
+        positions.forEach((shard, position) -> encoded.put(shard, position.encode()));
         return node.toString();
     }
 
     /**
-     * The one sequence number the cursor stands for, if it does.
+     * The one sequence number a cursor stands for.
+     *
+     * @param kinesisShardId null when the cursor was made from the number alone
      */
-    private Map.Entry<String, KinesisPosition> single() {
-        Map<String, KinesisPosition> at = positions;
-        if (at == null && type == MessiCursorStartingPointType.AT_PROVIDER_SEQUENCE) {
-            at = Map.of(shardId, KinesisPosition.at(sequenceNumber, inclusive));
+    private record Single(String kinesisShardId, KinesisPosition position) {
+    }
+
+    private Single single() {
+        if (positions == null && type == MessiCursorStartingPointType.AT_PROVIDER_SEQUENCE) {
+            return new Single(null, KinesisPosition.at(sequenceNumber, inclusive));
         }
-        if (at == null || at.size() != 1 || !at.values().iterator().next().hasSequenceNumber()) {
+        if (positions == null || positions.size() != 1 || !positions.values().iterator().next().hasSequenceNumber()) {
             throw new MessiNotCompatibleCursorException("Only cursors at one sequence number can be compared: " + this);
         }
-        return at.entrySet().iterator().next();
+        Map.Entry<String, KinesisPosition> only = positions.entrySet().iterator().next();
+        return new Single(only.getKey(), only.getValue());
     }
 
     @Override
@@ -123,17 +132,18 @@ public class KinesisMessiCursor implements MessiCursor {
         if (!(other instanceof KinesisMessiCursor o)) {
             throw new MessiNotCompatibleCursorException("Not a cursor of the Kinesis provider: " + other);
         }
-        Map.Entry<String, KinesisPosition> mine = single();
-        Map.Entry<String, KinesisPosition> theirs = o.single();
-        if (!Objects.equals(shardId, o.shardId) || !mine.getKey().equals(theirs.getKey())) {
+        Single mine = single();
+        Single theirs = o.single();
+        if (!Objects.equals(shardId, o.shardId) || mine.kinesisShardId() != null && theirs.kinesisShardId() != null
+                && !mine.kinesisShardId().equals(theirs.kinesisShardId())) {
             throw new MessiNotCompatibleCursorException("Cursors of different shards cannot be compared");
         }
-        int comparison = mine.getValue().numericSequenceNumber().compareTo(theirs.getValue().numericSequenceNumber());
+        int comparison = mine.position().numericSequenceNumber().compareTo(theirs.position().numericSequenceNumber());
         if (comparison != 0) {
             return comparison;
         }
         // at a message is before after it
-        return mine.getValue().type().compareTo(theirs.getValue().type());
+        return mine.position().type().compareTo(theirs.position().type());
     }
 
     @Override
@@ -152,7 +162,7 @@ public class KinesisMessiCursor implements MessiCursor {
         Duration externalIdTimestampTolerance;
         boolean inclusive = false;
         Map<String, KinesisPosition> positions;
-        boolean ofMessage;
+        long messageTime;
 
         @Override
         public Builder shardId(String shardId) {
@@ -215,7 +225,18 @@ public class KinesisMessiCursor implements MessiCursor {
                 JsonNode node = mapper.readTree(checkpoint);
                 JsonNode shard = node.get("shard");
                 JsonNode encoded = node.get("positions");
-                if (shard == null || !shard.isTextual() || encoded == null || !encoded.isObject()) {
+                JsonNode sequence = node.get("sequence");
+                if (shard == null || !shard.isTextual()) {
+                    throw new IllegalArgumentException("checkpoint is not valid: " + checkpoint);
+                }
+                this.shardId = shard.asText();
+                this.type = MessiCursorStartingPointType.AT_PROVIDER_SEQUENCE;
+                if (encoded == null && sequence != null && sequence.isTextual()) {
+                    this.sequenceNumber = sequence.asText();
+                    this.inclusive = node.path("inclusive").asBoolean(false);
+                    return this;
+                }
+                if (encoded == null || !encoded.isObject() || encoded.isEmpty()) {
                     throw new IllegalArgumentException("checkpoint is not valid: " + checkpoint);
                 }
                 Map<String, KinesisPosition> decoded = new LinkedHashMap<>();
@@ -223,13 +244,8 @@ public class KinesisMessiCursor implements MessiCursor {
                     Map.Entry<String, JsonNode> field = fields.next();
                     decoded.put(field.getKey(), KinesisPosition.decode(field.getValue().asText()));
                 }
-                this.shardId = shard.asText();
                 this.positions = new TreeMap<>(decoded);
-                this.ofMessage = node.path("message").asBoolean(false);
-                if (ofMessage && decoded.size() != 1) {
-                    throw new IllegalArgumentException("checkpoint is not valid: " + checkpoint);
-                }
-                this.type = MessiCursorStartingPointType.AT_PROVIDER_SEQUENCE;
+                this.messageTime = node.path("time").asLong(0);
                 return this;
             } catch (JsonProcessingException | NumberFormatException e) {
                 throw new IllegalArgumentException("checkpoint is not valid: " + checkpoint, e);

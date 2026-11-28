@@ -98,9 +98,14 @@ public class SQSMessiShard implements MessiShard {
         return closed;
     }
 
+    synchronized void beginClose() {
+        closed = true;
+        consumers.forEach(SQSMessiQueuingConsumer::beginClose);
+    }
+
     @Override
     public synchronized void close() {
-        closed = true;
+        beginClose(); // all at once, so that they are waited for together
         consumers.forEach(SQSMessiQueuingConsumer::close);
         consumers.clear();
     }
