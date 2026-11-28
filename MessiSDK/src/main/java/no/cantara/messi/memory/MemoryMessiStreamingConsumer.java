@@ -129,6 +129,7 @@ public class MemoryMessiStreamingConsumer implements MessiStreamingConsumer {
     @Override
     public MessiMessage receive(int timeout, TimeUnit unit) throws InterruptedException, MessiClosedException {
         long remaining = unit.toNanos(timeout);
+        async.settle();
         data.lock.lockInterruptibly();
         try {
             while (true) {
@@ -192,6 +193,7 @@ public class MemoryMessiStreamingConsumer implements MessiStreamingConsumer {
 
     @Override
     public MemoryMessiCursor currentPosition() {
+        async.settle();
         data.lock.lock();
         try {
             return shard.cursorOf().ulid(position.ulid).inclusive(position.inclusive).build();
@@ -202,6 +204,7 @@ public class MemoryMessiStreamingConsumer implements MessiStreamingConsumer {
 
     @Override
     public void seek(long timestamp) {
+        async.settle();
         data.lock.lock();
         try {
             position = from(MessiULIDUtils.beginningOf(timestamp), true);
