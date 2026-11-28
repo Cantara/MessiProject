@@ -3,11 +3,14 @@ package no.cantara.messi.filesystem;
 import no.cantara.config.ApplicationProperties;
 import no.cantara.messi.api.MessiClient;
 import no.cantara.messi.api.MessiClientFactory;
-import no.cantara.messi.avro.AvroMessiUtils;
+import no.cantara.messi.avro.AvroSettings;
 
-import java.nio.file.Path;
 import java.nio.file.Paths;
 
+/**
+ * Alias {@code filesystem}. Required: {@code filesystem.storage-folder} and {@code local-temp-folder}. The other keys
+ * are those of {@link AvroSettings}.
+ */
 public class FilesystemMessiClientFactory implements MessiClientFactory {
 
     @Override
@@ -22,39 +25,10 @@ public class FilesystemMessiClientFactory implements MessiClientFactory {
 
     @Override
     public MessiClient create(ApplicationProperties applicationProperties) {
-        String localTempFolderConfig = applicationProperties.get("local-temp-folder");
-        if (localTempFolderConfig == null) {
-            throw new IllegalArgumentException("Missing configuration property: local-temp-folder");
-        }
-        String avroFileMaxSecondsConfig = applicationProperties.get("avro-file.max.seconds");
-        if (avroFileMaxSecondsConfig == null) {
-            throw new IllegalArgumentException("Missing configuration property: avro-file.max.seconds");
-        }
-        String avroFileMaxBytesConfig = applicationProperties.get("avro-file.max.bytes");
-        if (avroFileMaxBytesConfig == null) {
-            throw new IllegalArgumentException("Missing configuration property: avro-file.max.bytes");
-        }
-        String avroFileSyncInterval = applicationProperties.get("avro-file.sync.interval");
-        if (avroFileSyncInterval == null) {
-            throw new IllegalArgumentException("Missing configuration property: avro-file.sync.interval");
-        }
-        String listingMinIntervalSeconds = applicationProperties.get("listing.min-interval-seconds");
-        if (listingMinIntervalSeconds == null) {
-            throw new IllegalArgumentException("Missing configuration property: listing.min-interval-seconds");
-        }
-        String filesystemStorageFolderConfig = applicationProperties.get("filesystem.storage-folder");
-        if (filesystemStorageFolderConfig == null) {
+        String storageFolder = applicationProperties.get("filesystem.storage-folder");
+        if (storageFolder == null || storageFolder.isBlank()) {
             throw new IllegalArgumentException("Missing configuration property: filesystem.storage-folder");
         }
-
-        Path localTempFolder = Paths.get(localTempFolderConfig);
-        long avroMaxSeconds = Long.parseLong(avroFileMaxSecondsConfig);
-        long avroMaxBytes = Long.parseLong(avroFileMaxBytesConfig);
-        int avroSyncInterval = Integer.parseInt(avroFileSyncInterval);
-        int minListingIntervalSeconds = Integer.parseInt(listingMinIntervalSeconds);
-        Path storageFolder = Paths.get(filesystemStorageFolderConfig);
-        AvroMessiUtils readOnlyFilesystemMessiUtils = new FilesystemMessiUtils(storageFolder);
-        AvroMessiUtils readWriteFilesystemMessiUtils = new FilesystemMessiUtils(storageFolder);
-        return new FilesystemMessiClient(localTempFolder, avroMaxSeconds, avroMaxBytes, avroSyncInterval, minListingIntervalSeconds, readOnlyFilesystemMessiUtils, readWriteFilesystemMessiUtils, storageFolder);
+        return new FilesystemMessiClient(Paths.get(storageFolder), AvroSettings.of(applicationProperties));
     }
 }

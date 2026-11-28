@@ -30,17 +30,12 @@
             </dependency>
             <dependency>
                 <groupId>no.cantara.messi</groupId>
+                <artifactId>messi-avro</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>no.cantara.messi</groupId>
                 <artifactId>messi-filesystem-provider</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>no.cantara.messi</groupId>
-                <artifactId>messi-s3-provider</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>no.cantara.messi</groupId>
-                <artifactId>messi-gcs-provider</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>

@@ -23,19 +23,23 @@ final class FilesystemUnderTest {
     static MessiClient create() {
         try {
             Path root = Files.createTempDirectory(Files.createDirectories(Paths.get("target")), "fs-tck-");
-            ApplicationProperties configuration = ApplicationProperties.builder()
-                    .values()
-                    .put("local-temp-folder", root.resolve("tmp").toString())
-                    .put("avro-file.max.seconds", "1")
-                    .put("avro-file.max.bytes", Long.toString(64 * 1024))
-                    .put("avro-file.sync.interval", "4096")
-                    .put("listing.min-interval-seconds", "0")
-                    .put("filesystem.storage-folder", root.resolve("store").toString())
-                    .end()
-                    .build();
-            return ProviderLoader.configure(configuration, "filesystem", MessiClientFactory.class);
+            return create(root, "1", Long.toString(64 * 1024));
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+    }
+
+    static MessiClient create(Path root, String maxSeconds, String maxBytes) {
+        ApplicationProperties configuration = ApplicationProperties.builder()
+                .values()
+                .put("local-temp-folder", root.resolve("tmp").toString())
+                .put("avro-file.max.seconds", maxSeconds)
+                .put("avro-file.max.bytes", maxBytes)
+                .put("avro-file.sync.interval", "4096")
+                .put("poll-interval.ms", "50")
+                .put("filesystem.storage-folder", root.resolve("store").toString())
+                .end()
+                .build();
+        return ProviderLoader.configure(configuration, "filesystem", MessiClientFactory.class);
     }
 }
