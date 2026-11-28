@@ -56,5 +56,6 @@ If you implement a provider: see `no.cantara.messi.spi` and run `messi-tck`.
 | sqs | `provider.technology` of a message | `sqs` |
 | kinesis | `stream.name` | `stream.prefix`, one stream per topic |
 | kinesis | `checkpoints.folder` | removed; you keep checkpoints |
+| kinesis | shard ids were Kinesis shard ids | `0`..`N-1`; N is the stream tag `messi.shards`, 1 without it |
 
 All keys are listed in [providers.md](providers.md).
