@@ -38,7 +38,7 @@ final class S3UnderTest {
             if (System.getenv("CI") == null && !DockerClientFactory.instance().isDockerAvailable()) {
                 throw new SkipException("Docker is not available");
             }
-            GenericContainer<?> localstack = new GenericContainer<>("localstack/localstack:4.9.2")
+            GenericContainer<?> localstack = new GenericContainer<>("localstack/localstack:4.14.0")
                     .withEnv("SERVICES", "s3")
                     .withExposedPorts(4566)
                     .waitingFor(Wait.forHttp("/_localstack/health").forPort(4566));
