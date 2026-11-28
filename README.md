@@ -69,6 +69,23 @@ try (MessiClient client = ProviderLoader.configure(configuration, "filesystem", 
 }
 ```
 
+A topic can have several shards; messages with the same partition key stay in order on one of them. Read each shard
+with its own consumer, and keep their positions together in a `MessiTopicCheckpoint`:
+
+```java
+MessiTopicCheckpoint checkpoint = MessiTopicCheckpoint.parse(stored); // or MessiTopicCheckpoint.empty()
+for (String shardId : topic.shards()) {
+    MessiShard shard = topic.shardOf(shardId);
+    try (MessiStreamingConsumer consumer = shard.streamingConsumer(checkpoint.cursorFor(shard))) {
+        for (MessiMessage message; (message = consumer.receive(1, TimeUnit.SECONDS)) != null; ) {
+            // process it
+        }
+        checkpoint = checkpoint.with(shardId, consumer.currentPosition());
+    }
+}
+stored = checkpoint.checkpoint();
+```
+
 A queue (`sqs`, `memory`) is consumed with acknowledgements instead of positions:
 
 ```java

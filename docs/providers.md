@@ -12,7 +12,8 @@ What each provider supports, its configuration and its limits. The behaviour the
 | Compare cursors | yes | yes | no | within one Kinesis shard |
 | External id, time and sequence cursors | yes | yes | no | yes |
 | `seek(time)` goes by | the ULID | the ULID | no | arrival at Kinesis |
-| `shards()` | `0`..`N-1` | `0` | `null` | shard lineages |
+| `shards()` | `0`..`N-1` | `0`..`N-1` | `null` | shard lineages |
+| Order | per shard | per shard | none; per message group on FIFO | per partition key |
 
 `discard` accepts messages and keeps none.
 
@@ -32,8 +33,15 @@ None of the cloud providers has yet been run against the real cloud service: the
 
 They share one engine, [messi-avro](../MessiAvro).
 
-**Layout.** `<topic>/shards/0/segments/<number>.avro` and `<topic>/metadata/<key>`. Segments are numbered without
-gaps and never changed.
+**Layout.** `<topic>/shards/<shard>/segments/<number>.avro`, `<topic>/metadata/<key>` and `<topic>/shard-count`.
+Segments are numbered without gaps and never changed.
+
+**Shards (since 1.1).** A topic is created, by its first producer, with `shard.count` shards, and keeps that number.
+A message goes to the shard of its partition key ([the contract](contract.md#shards)). Give readers the same
+`shard.count` as writers, or create the topic with a producer first: until it exists, a reader reports its own
+setting. A call whose messages span shards is stored shard by shard and can end in `MessiPartialPublishException`.
+Topics written by 1.0 have one shard. A 1.0 client knows only shard `0`, so upgrade every writer and reader before
+creating a topic with more.
 
 **When a message is visible.** Publishing writes to a window file in `local-temp-folder`. Consumers see the messages
 when the window is uploaded: when it is `avro-file.max.seconds` old, `avro-file.max.bytes` large, or the producer
@@ -49,12 +57,15 @@ closes.
 
 Keep `local-temp-folder` on disk that outlives the process, one folder per store.
 
-**One writer per shard.** Several producers of one client share a writer. A second process that writes the same topic
-gets `MessiWriterConflictException`; no message is overwritten.
+**One writer per shard.** Several producers of one client share a writer. A second process that writes the same shard
+gets `MessiWriterConflictException`; no message is overwritten. In a topic with several shards a writer takes a shard
+when it first publishes to it, so processes that publish different keys can share a topic. Each process needs its own
+`local-temp-folder`.
 
 | Key | Default | |
 |---|---|---|
 | `local-temp-folder` | required | |
+| `shard.count` | 1 | shards of a topic this client creates, at most 1024 |
 | `avro-file.max.seconds` | 60 | upload a window this old |
 | `avro-file.max.bytes` | 67108864 | or this large |
 | `avro-file.sync.interval` | 524288 | force the window to disk this often |
@@ -104,6 +115,12 @@ Permissions: `storage.objects.list`, `.get`, `.create`, `.delete`. Class path on
 A topic is one queue, `queue.prefix` + topic. No positions: no cursors, no streaming, no metadata. Delivery is at
 least once and in no promised order. A message is at most 1 MiB in its JSON form.
 
+**FIFO queues (since 1.1).** With `queue.fifo=true` a topic is the queue `queue.prefix` + topic + `.fifo`. The message
+group is `ordering.group` of the message, else its partition key, else one group for all the rest; a name SQS does not
+take is replaced by its digest. SQS delivers each group in order and holds a group back while one of its messages is
+unacked. Publishing the same message again still stores it again. `publish.order=batched` sends faster, but a refused
+message can then arrive after a later one of its group.
+
 | Key | Default | |
 |---|---|---|
 | `region` | the AWS default chain | |
@@ -111,6 +128,8 @@ least once and in no promised order. A message is at most 1 MiB in its JSON form
 | `sqs.endpoint` | | an emulator |
 | `queue.prefix` | empty | |
 | `queue.autocreate` | false | |
+| `queue.fifo` | false | |
+| `publish.order` | `strict` | FIFO only; or `batched` |
 | `queue.visibility-timeout-seconds` | 30 | of a created queue |
 | `queue.max-receive-count` | 5 | of a created queue; 0 for no dead-letter queue |
 | `queue.dead-letter.suffix` | `-dlq` | |

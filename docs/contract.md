@@ -68,6 +68,7 @@ does not have is `UnsupportedOperationException`.
   `MessiShardRouter`: the first 8 bytes of the MD5 of the key, unsigned, modulo the shard count; a message without a
   key goes to shard `0`. Kinesis uses AWS's own hashing.
 - Order holds per shard, not across shards.
+- A checkpoint of one shard is refused on another.
 - The number of shards of a topic is fixed when it is created.
 - A consumer reads one shard. `MessiTopicCheckpoint` holds the checkpoint of each shard of a topic as one string.
 

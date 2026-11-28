@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.0 (not released)
+
+### Added
+
+- Shards on the filesystem, S3 and Cloud Storage providers: `shard.count`, routing by partition key, one writer per
+  shard.
+- `MessiTopicCheckpoint`: the checkpoints of a topic's shards as one string.
+- SQS FIFO queues (`queue.fifo`).
+
+Topics written by 1.0 are read and written as before, with one shard.
+
 ## 1.0.0 (not released)
 
 The modules, which lived in six repositories, are one project with one version. See
