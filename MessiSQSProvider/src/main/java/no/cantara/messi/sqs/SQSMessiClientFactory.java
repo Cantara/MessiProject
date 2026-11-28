@@ -1,5 +1,6 @@
 package no.cantara.messi.sqs;
 
+import software.amazon.awssdk.http.apache5.Apache5HttpClient;
 import no.cantara.config.ApplicationProperties;
 import no.cantara.messi.api.MessiClientFactory;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
@@ -19,6 +20,7 @@ import java.time.Duration;
  * <li>{@code region}: otherwise the AWS default region chain</li>
  * <li>{@code credentials.keyid} and {@code credentials.secret}: otherwise the AWS default credentials chain</li>
  * <li>{@code sqs.endpoint}: another endpoint, such as a local emulator</li>
+ * <li>{@code max.connections}: connections to SQS, 500 by default; each consumer that waits holds one</li>
  * </ul>
  * and the keys of {@link SQSMessiSettings}.
  */
@@ -41,7 +43,10 @@ public class SQSMessiClientFactory implements MessiClientFactory {
     }
 
     static SqsClient sqsClient(ApplicationProperties configuration) {
+        String connections = blankToNull(configuration.get("max.connections"));
         SqsClientBuilder builder = SqsClient.builder()
+                .httpClientBuilder(Apache5HttpClient.builder()
+                        .maxConnections(connections == null ? 500 : Integer.parseInt(connections.trim())))
                 // longer than the longest long poll, which is 20 seconds
                 .overrideConfiguration(config -> config.apiCallAttemptTimeout(Duration.ofSeconds(30)))
                 .credentialsProvider(credentials(configuration));

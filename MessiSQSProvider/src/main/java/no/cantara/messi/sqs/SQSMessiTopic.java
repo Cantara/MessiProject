@@ -70,6 +70,12 @@ public class SQSMessiTopic implements MessiTopic {
         return closed;
     }
 
+    synchronized void beginClose() {
+        if (shard != null) {
+            shard.beginClose();
+        }
+    }
+
     @Override
     public synchronized void close() {
         closed = true;
