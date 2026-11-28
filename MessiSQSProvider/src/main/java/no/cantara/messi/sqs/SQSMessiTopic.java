@@ -85,6 +85,16 @@ public class SQSMessiTopic implements MessiTopic {
     public class SQSMessiShard implements MessiShard {
 
         @Override
+        public String id() {
+            return firstShard();
+        }
+
+        @Override
+        public boolean isClosed() {
+            return SQSMessiTopic.this.isClosed();
+        }
+
+        @Override
         public boolean supportsQueuing() {
             return true;
         }

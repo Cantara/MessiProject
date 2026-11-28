@@ -6,17 +6,27 @@ import no.cantara.messi.api.MessiNotCompatibleCursorException;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Objects;
 
+/**
+ * The only position of a topic that keeps nothing.
+ */
 public class DiscardingMessiCursor implements MessiCursor {
+
+    private static final String CHECKPOINT = "discard";
 
     @Override
     public String checkpoint() {
-        return "";
+        return CHECKPOINT;
     }
 
     @Override
-    public int compareTo(MessiCursor o) throws NullPointerException, MessiNotCompatibleCursorException {
-        throw new MessiNotCompatibleCursorException("This cursor can never be compared to anything, please use a different provider");
+    public int compareTo(MessiCursor other) throws NullPointerException, MessiNotCompatibleCursorException {
+        Objects.requireNonNull(other);
+        if (!(other instanceof DiscardingMessiCursor)) {
+            throw new MessiNotCompatibleCursorException("Not a cursor of the discard provider: " + other);
+        }
+        return 0;
     }
 
     static class Builder implements MessiCursor.Builder {
@@ -26,12 +36,12 @@ public class DiscardingMessiCursor implements MessiCursor {
         }
 
         @Override
-        public MessiCursor.Builder now() {
+        public Builder now() {
             return this;
         }
 
         @Override
-        public MessiCursor.Builder oldest() {
+        public Builder oldest() {
             return this;
         }
 
@@ -51,7 +61,7 @@ public class DiscardingMessiCursor implements MessiCursor {
         }
 
         @Override
-        public MessiCursor.Builder externalId(String externalId, Instant externalIdTimestamp, Duration externalIdTimestampTolerance) {
+        public Builder externalId(String externalId, Instant externalIdTimestamp, Duration externalIdTimestampTolerance) {
             return this;
         }
 
@@ -61,7 +71,10 @@ public class DiscardingMessiCursor implements MessiCursor {
         }
 
         @Override
-        public MessiCursor.Builder checkpoint(String checkpoint) {
+        public Builder checkpoint(String checkpoint) {
+            if (!CHECKPOINT.equals(checkpoint)) {
+                throw new IllegalArgumentException("checkpoint is not valid: " + checkpoint);
+            }
             return this;
         }
 

@@ -1,6 +1,10 @@
 package no.cantara.messi.api;
 
-public class MessiClosedException extends RuntimeException {
+/**
+ * The client, topic, shard, producer or consumer was closed before or during the call.
+ */
+public class MessiClosedException extends MessiException {
+
     public MessiClosedException() {
     }
 
@@ -14,9 +18,5 @@ public class MessiClosedException extends RuntimeException {
 
     public MessiClosedException(Throwable cause) {
         super(cause);
-    }
-
-    public MessiClosedException(String message, Throwable cause, boolean enableSuppression, boolean writableStackTrace) {
-        super(message, cause, enableSuppression, writableStackTrace);
     }
 }

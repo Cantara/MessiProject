@@ -6,38 +6,44 @@ import no.cantara.messi.api.MessiStreamingConsumer;
 import no.cantara.messi.protos.MessiMessage;
 
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 public class DiscardingMessiStreamingConsumer implements MessiStreamingConsumer {
 
-    final DiscardingMessiShard shard;
-    final String topicName;
+    private final DiscardingMessiShard shard;
+    private final Consumer<DiscardingMessiStreamingConsumer> closeAction;
+    private final CountDownLatch closed = new CountDownLatch(1);
+    private final CompletableFuture<MessiMessage> never = new CompletableFuture<>();
 
-    public DiscardingMessiStreamingConsumer(DiscardingMessiShard shard, String topicName) {
+    DiscardingMessiStreamingConsumer(DiscardingMessiShard shard, Consumer<DiscardingMessiStreamingConsumer> closeAction) {
         this.shard = shard;
-        this.topicName = topicName;
+        this.closeAction = closeAction;
     }
 
     @Override
     public String topic() {
-        return topicName;
+        return shard.topic().name();
     }
 
     @Override
     public MessiMessage receive(int timeout, TimeUnit unit) throws InterruptedException, MessiClosedException {
+        if (closed.await(timeout, unit)) {
+            throw new MessiClosedException("The consumer is closed");
+        }
         return null;
     }
 
-    static final CompletableFuture<MessiMessage> COMPLETED = CompletableFuture.completedFuture(null);
-
     @Override
-    public CompletableFuture<? extends MessiMessage> receiveAsync() {
-        return COMPLETED;
+    public CompletableFuture<MessiMessage> receiveAsync() {
+        // a copy, so that cancelling one future does not cancel the others
+        return never.thenApply(message -> message);
     }
 
     @Override
     public MessiCursor currentPosition() {
-        return null;
+        return new DiscardingMessiCursor();
     }
 
     @Override
@@ -51,10 +57,13 @@ public class DiscardingMessiStreamingConsumer implements MessiStreamingConsumer 
 
     @Override
     public boolean isClosed() {
-        return false;
+        return closed.getCount() == 0;
     }
 
     @Override
     public void close() {
+        closed.countDown();
+        never.completeExceptionally(new MessiClosedException("The consumer was closed"));
+        closeAction.accept(this);
     }
 }

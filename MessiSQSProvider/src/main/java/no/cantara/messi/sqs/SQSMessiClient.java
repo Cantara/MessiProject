@@ -39,21 +39,6 @@ public class SQSMessiClient implements MessiClient {
     }
 
     @Override
-    public MessiCursor.Builder cursorOf() {
-        throw new UnsupportedOperationException();
-    }
-
-    @Override
-    public MessiMessage lastMessage(String topic, String shardId) throws MessiClosedException {
-        throw new UnsupportedOperationException();
-    }
-
-    @Override
-    public List<String> shards(String topic) {
-        throw new UnsupportedOperationException();
-    }
-
-    @Override
     public boolean isClosed() {
         return closed.get();
     }
@@ -68,8 +53,7 @@ public class SQSMessiClient implements MessiClient {
         sqsClient.close();
     }
 
-    @Override
-    public MessiMetadataClient metadata(String topic) {
+        public MessiMetadataClient metadata(String topic) {
         throw new UnsupportedOperationException("SQS provider does not support metadata-client");
     }
 }

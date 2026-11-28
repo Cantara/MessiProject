@@ -19,8 +19,7 @@ public class S3MessiClient extends AvroMessiClient {
         this.bucketName = bucketName;
     }
 
-    @Override
-    public MessiMetadataClient metadata(String topic) {
+        public MessiMetadataClient metadata(String topic) {
         return new S3MessiMetadataClient(s3Client, bucketName, topic);
     }
 

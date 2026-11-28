@@ -25,6 +25,11 @@
             </dependency>
             <dependency>
                 <groupId>no.cantara.messi</groupId>
+                <artifactId>messi-tck</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>no.cantara.messi</groupId>
                 <artifactId>messi-filesystem-provider</artifactId>
                 <version>${project.version}</version>
             </dependency>

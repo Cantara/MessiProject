@@ -5,52 +5,120 @@ import no.cantara.messi.api.MessiQueuingAsyncMessageHandle;
 import no.cantara.messi.api.MessiQueuingConsumer;
 import no.cantara.messi.api.MessiQueuingMessageHandle;
 import no.cantara.messi.protos.MessiMessage;
+import no.cantara.messi.spi.MessiSerialExecutor;
 
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
-class MemoryMessiQueuingConsumer implements MessiQueuingConsumer {
+public class MemoryMessiQueuingConsumer implements MessiQueuingConsumer {
 
-    final MemoryMessiShard shard;
-    final MemoryMessiTopic topic;
-    final Consumer<MemoryMessiQueuingConsumer> closeAction;
-    final AtomicBoolean closed = new AtomicBoolean(false);
+    private final MemoryMessiShard shard;
+    private final MemoryShardData data;
+    private final long visibilityTimeoutNanos;
+    private final Consumer<AutoCloseable> closeAction;
+    private final MessiSerialExecutor async;
+    private volatile boolean closed;
 
-    public MemoryMessiQueuingConsumer(MemoryMessiShard shard, MemoryMessiTopic topic, Consumer<MemoryMessiQueuingConsumer> closeAction) {
+    MemoryMessiQueuingConsumer(MemoryMessiShard shard, MemoryShardData data, long visibilityTimeoutMillis, Consumer<AutoCloseable> closeAction) {
         this.shard = shard;
-        this.topic = topic;
+        this.data = data;
+        this.visibilityTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(visibilityTimeoutMillis);
         this.closeAction = closeAction;
+        this.async = new MessiSerialExecutor("messi-memory-queue-" + shard.topic().name() + "-" + data.id);
     }
 
     @Override
     public String topic() {
-        return topic.name();
+        return shard.topic().name();
     }
 
     @Override
     public MessiQueuingMessageHandle receive(int timeout, TimeUnit unit) throws InterruptedException, MessiClosedException {
-        MessiMessage message = doReceive(timeout, unit);
-        if (message == null) {
-            return null;
+        Integer index = take(unit.toNanos(timeout));
+        return index == null ? null : new Handle(index);
+    }
+
+    /**
+     * @return the log index of a message that is now in flight, or null on timeout
+     */
+    private Integer take(long remaining) throws InterruptedException {
+        data.lock.lockInterruptibly();
+        try {
+            while (true) {
+                if (closed) {
+                    throw new MessiClosedException("The consumer is closed");
+                }
+                long now = System.nanoTime();
+                long nextDue = Long.MAX_VALUE;
+                Integer due = null;
+                for (Map.Entry<Integer, Long> entry : data.inFlight.entrySet()) {
+                    long wait = entry.getValue() - now;
+                    if (wait <= 0) {
+                        due = entry.getKey();
+                        break;
+                    }
+                    nextDue = Math.min(nextDue, wait);
+                }
+                if (due == null && data.queueNext < data.log.size()) {
+                    due = data.queueNext++;
+                }
+                if (due != null) {
+                    data.inFlight.put(due, now + visibilityTimeoutNanos);
+                    return due;
+                }
+                if (remaining <= 0) {
+                    return null;
+                }
+                long slice = Math.min(remaining, nextDue);
+                long left = data.changed.awaitNanos(slice);
+                remaining -= slice - Math.max(left, 0);
+            }
+        } finally {
+            data.lock.unlock();
         }
-        return new MemoryMessiQueuingMessageHandle(topic, message);
     }
 
     @Override
     public CompletableFuture<? extends MessiQueuingAsyncMessageHandle> receiveAsync() {
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                MessiMessage message = doReceive(5, TimeUnit.MINUTES);
-                if (message == null) {
-                    return null;
+        return async.submit(stop -> {
+            while (!stop.getAsBoolean()) {
+                Integer index = take(TimeUnit.MILLISECONDS.toNanos(100));
+                if (index != null) {
+                    return new AsyncHandle(index);
                 }
-                return new MemoryMessiQueuingAsyncMessageHandle(topic, message);
-            } catch (InterruptedException e) {
-                throw new RuntimeException(e);
             }
-        });
+            return null;
+        }, unread -> returnToQueue(unread.index));
+    }
+
+    private void returnToQueue(int index) {
+        data.lock.lock();
+        try {
+            data.inFlight.replace(index, System.nanoTime());
+            data.changed.signalAll();
+        } finally {
+            data.lock.unlock();
+        }
+    }
+
+    private MessiMessage messageAt(int index) {
+        data.lock.lock();
+        try {
+            return data.log.get(index);
+        } finally {
+            data.lock.unlock();
+        }
+    }
+
+    private void acknowledge(int index) {
+        data.lock.lock();
+        try {
+            data.inFlight.remove(index);
+        } finally {
+            data.lock.unlock();
+        }
     }
 
     @Override
@@ -58,42 +126,57 @@ class MemoryMessiQueuingConsumer implements MessiQueuingConsumer {
         return shard;
     }
 
-    private MessiMessage doReceive(int timeout, TimeUnit unit) throws InterruptedException {
-        long expireTimeNano = System.nanoTime() + unit.toNanos(timeout);
-        topic.tryLock(5, TimeUnit.SECONDS);
-        try {
-            while (topic.isEmpty()) {
-                if (isClosed()) {
-                    throw new MessiClosedException();
-                }
-                long durationNano = expireTimeNano - System.nanoTime();
-                if (durationNano <= 0) {
-                    return null; // timeout
-                }
-                topic.awaitProduction(durationNano, TimeUnit.NANOSECONDS);
-            }
-            MessiMessage message = topic.pollQueue();
-            return message;
-        } finally {
-            topic.unlock();
-        }
-    }
-
     @Override
     public boolean isClosed() {
-        return closed.get();
+        return closed;
     }
 
     @Override
     public void close() {
+        closed = true;
+        data.wakeAll();
+        async.cancelAndClose();
         closeAction.accept(this);
-        closed.set(true);
-        if (topic.tryLock()) {
-            try {
-                topic.signalProduction();
-            } finally {
-                topic.unlock();
-            }
+    }
+
+    private final class Handle implements MessiQueuingMessageHandle {
+        private final int index;
+        private final MessiMessage message;
+
+        private Handle(int index) {
+            this.index = index;
+            this.message = messageAt(index);
+        }
+
+        @Override
+        public MessiMessage message() {
+            return message;
+        }
+
+        @Override
+        public void ack() {
+            acknowledge(index);
+        }
+    }
+
+    private final class AsyncHandle implements MessiQueuingAsyncMessageHandle {
+        private final int index;
+        private final MessiMessage message;
+
+        private AsyncHandle(int index) {
+            this.index = index;
+            this.message = messageAt(index);
+        }
+
+        @Override
+        public MessiMessage message() {
+            return message;
+        }
+
+        @Override
+        public CompletableFuture<Void> ack() {
+            acknowledge(index);
+            return CompletableFuture.completedFuture(null);
         }
     }
 }

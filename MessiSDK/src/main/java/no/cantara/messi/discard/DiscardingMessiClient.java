@@ -2,36 +2,39 @@ package no.cantara.messi.discard;
 
 import no.cantara.messi.api.MessiClient;
 import no.cantara.messi.api.MessiClosedException;
-import no.cantara.messi.protos.MessiMessage;
 
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * Accepts everything and keeps nothing, alias {@code discard}. Consumers never receive a message.
+ */
 public class DiscardingMessiClient implements MessiClient {
 
-    @Override
-    public DiscardingMessiTopic topicOf(String name) {
-        return new DiscardingMessiTopic(this, name);
-    }
+    private final Set<DiscardingMessiTopic> topics = ConcurrentHashMap.newKeySet();
+    private volatile boolean closed;
 
     @Override
-    public DiscardingMessiCursor.Builder cursorOf() {
-        return new DiscardingMessiCursor.Builder();
-    }
-
-    @Override
-    public MessiMessage lastMessage(String topic, String shardId) throws MessiClosedException {
-        return null;
+    public synchronized DiscardingMessiTopic topicOf(String name) {
+        Objects.requireNonNull(name, "name");
+        if (closed) {
+            throw new MessiClosedException("The client is closed");
+        }
+        DiscardingMessiTopic topic = new DiscardingMessiTopic(this, name, topics::remove);
+        topics.add(topic);
+        return topic;
     }
 
     @Override
     public boolean isClosed() {
-        return false;
+        return closed;
     }
 
     @Override
-    public void close() {
-    }
-
-    @Override
-    public DiscardingMessiMetadataClient metadata(String topic) {
-        return new DiscardingMessiMetadataClient(topic);
+    public synchronized void close() {
+        closed = true;
+        topics.forEach(DiscardingMessiTopic::close);
+        topics.clear();
     }
 }

@@ -51,18 +51,6 @@ public abstract class AvroMessiClient implements MessiClient {
     public abstract AvroMessiTopic topicOf(String name);
 
     @Override
-    public AvroMessiCursor.Builder cursorOf() {
-        return new AvroMessiCursor.Builder();
-    }
-
-    @Override
-    public MessiMessage lastMessage(String topic, String shardId) throws MessiClosedException {
-        AvroMessiTopic messiTopic = topicOf(topic);
-        AvroMessiShard messiShard = messiTopic.shardOf(shardId);
-        return messiShard.lastMessage();
-    }
-
-    @Override
     public boolean isClosed() {
         return closed.get();
     }

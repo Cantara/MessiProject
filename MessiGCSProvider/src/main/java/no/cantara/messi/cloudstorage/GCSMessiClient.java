@@ -19,8 +19,7 @@ public class GCSMessiClient extends AvroMessiClient {
         this.bucketName = bucketName;
     }
 
-    @Override
-    public MessiMetadataClient metadata(String topic) {
+        public MessiMetadataClient metadata(String topic) {
         return new GCSMessiMetadataClient(storage, bucketName, topic);
     }
 

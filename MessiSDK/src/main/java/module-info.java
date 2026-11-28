@@ -10,6 +10,7 @@ module messi.sdk {
 
     exports no.cantara.messi.api;
     exports no.cantara.messi.protos;
+    exports no.cantara.messi.spi;
     exports no.cantara.messi.discard;
     exports no.cantara.messi.memory;
 }

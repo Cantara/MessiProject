@@ -1,106 +1,118 @@
 package no.cantara.messi.memory;
 
+import no.cantara.messi.api.MessiClosedException;
 import no.cantara.messi.api.MessiCursor;
-import no.cantara.messi.api.MessiQueuingConsumer;
+import no.cantara.messi.api.MessiNotCompatibleCursorException;
 import no.cantara.messi.api.MessiShard;
-import no.cantara.messi.api.MessiStreamingConsumer;
 import no.cantara.messi.api.MessiULIDUtils;
 import no.cantara.messi.protos.MessiMessage;
 
-import java.util.List;
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class MemoryMessiShard implements MessiShard {
 
-    final String shardId;
-    final MemoryMessiTopic topic;
-    final List<MemoryMessiQueuingConsumer> queueingConsumers = new CopyOnWriteArrayList<>();
-    final List<MemoryMessiStreamingConsumer> streamingConsumers = new CopyOnWriteArrayList<>();
+    private final MemoryMessiTopic topic;
+    private final MemoryShardData data;
+    private final long visibilityTimeoutMillis;
+    private final Set<AutoCloseable> consumers = ConcurrentHashMap.newKeySet();
+    private volatile boolean closed;
 
-    public MemoryMessiShard(String shardId, MemoryMessiTopic topic) {
-        this.shardId = shardId;
+    MemoryMessiShard(MemoryMessiTopic topic, MemoryShardData data, long visibilityTimeoutMillis) {
         this.topic = topic;
+        this.data = data;
+        this.visibilityTimeoutMillis = visibilityTimeoutMillis;
     }
 
+    @Override
+    public String id() {
+        return data.id;
+    }
+
+    @Override
     public boolean supportsQueuing() {
         return true;
     }
 
-    public MessiQueuingConsumer queuingConsumer() {
-        return new MemoryMessiQueuingConsumer(this, topic, queueingConsumers::remove);
+    @Override
+    public synchronized MemoryMessiQueuingConsumer queuingConsumer() {
+        requireOpen();
+        MemoryMessiQueuingConsumer consumer = new MemoryMessiQueuingConsumer(this, data, visibilityTimeoutMillis, consumers::remove);
+        consumers.add(consumer);
+        return consumer;
     }
 
+    @Override
     public boolean supportsStreaming() {
         return true;
     }
 
-    public MessiStreamingConsumer streamingConsumer(MessiCursor initialPosition) {
-        MemoryMessiStreamingConsumer consumer = new MemoryMessiStreamingConsumer(this, topic, (MemoryMessiCursor) initialPosition, streamingConsumers::remove);
-        streamingConsumers.add(consumer);
+    @Override
+    public synchronized MemoryMessiStreamingConsumer streamingConsumer(MessiCursor initialPosition) {
+        requireOpen();
+        if (!(initialPosition instanceof MemoryMessiCursor)) {
+            throw new MessiNotCompatibleCursorException("Not a cursor of the memory provider: " + initialPosition);
+        }
+        MemoryMessiCursor cursor = (MemoryMessiCursor) initialPosition;
+        if (cursor.shardId != null && !cursor.shardId.equals(data.id)) {
+            throw new MessiNotCompatibleCursorException(String.format("The cursor belongs to shard %s, not %s", cursor.shardId, data.id));
+        }
+        MemoryMessiStreamingConsumer consumer = new MemoryMessiStreamingConsumer(this, data, cursor, consumers::remove);
+        consumers.add(consumer);
         return consumer;
     }
 
+    @Override
     public MemoryMessiCursor.Builder cursorOf() {
-        return new MemoryMessiCursor.Builder()
-                .shardId(shardId);
+        return new MemoryMessiCursor.Builder().shardId(data.id);
     }
 
+    @Override
     public MemoryMessiCursor cursorOfCheckpoint(String checkpoint) {
-        return new MemoryMessiCursor.Builder()
-                .shardId(shardId)
-                .checkpoint(checkpoint)
-                .build();
+        return cursorOf().checkpoint(checkpoint).build();
     }
 
+    @Override
     public MemoryMessiCursor cursorAt(MessiMessage message) {
-        return new MemoryMessiCursor.Builder()
-                .shardId(shardId)
-                .ulid(MessiULIDUtils.toUlid(message.getUlid()))
-                .inclusive(true)
-                .build();
+        return cursorOf().ulid(MessiULIDUtils.toUlid(message.getUlid())).inclusive(true).build();
     }
 
+    @Override
     public MemoryMessiCursor cursorAfter(MessiMessage message) {
-        return new MemoryMessiCursor.Builder()
-                .shardId(shardId)
-                .ulid(MessiULIDUtils.toUlid(message.getUlid()))
-                .inclusive(false)
-                .build();
+        return cursorOf().ulid(MessiULIDUtils.toUlid(message.getUlid())).inclusive(false).build();
     }
 
+    @Override
+    public MessiMessage lastMessage() {
+        requireOpen();
+        data.lock.lock();
+        try {
+            return data.log.isEmpty() ? null : data.log.get(data.log.size() - 1);
+        } finally {
+            data.lock.unlock();
+        }
+    }
+
+    @Override
     public MemoryMessiCursor cursorAtLastMessage() {
-        MessiMessage lastMessage = topic.lastMessage();
-        if (lastMessage == null) {
-            return null;
-        }
-        return cursorAt(lastMessage);
+        MessiMessage last = lastMessage();
+        return last == null ? null : cursorAt(last);
     }
 
+    @Override
     public MemoryMessiCursor cursorAfterLastMessage() {
-        long now = System.currentTimeMillis();
-        MessiMessage lastMessage = topic.lastMessage();
-        if (lastMessage == null) {
-            return cursorOf()
-                    .ulid(MessiULIDUtils.beginningOf(now))
-                    .inclusive(true)
-                    .build();
-        }
-        return cursorAfter(lastMessage);
+        MessiMessage last = lastMessage();
+        return last == null ? cursorOf().ulid(MessiULIDUtils.beginningOfTime()).inclusive(true).build() : cursorAfter(last);
     }
 
+    @Override
     public MemoryMessiCursor cursorHead() {
-        return new MemoryMessiCursor.Builder()
-                .shardId(shardId)
-                .now()
-                .build();
+        return cursorOf().now().build();
     }
 
+    @Override
     public MemoryMessiCursor cursorAtTrimHorizon() {
-        return new MemoryMessiCursor.Builder()
-                .shardId(shardId)
-                .oldest()
-                .inclusive(true)
-                .build();
+        return cursorOf().oldest().inclusive(true).build();
     }
 
     @Override
@@ -109,14 +121,29 @@ public class MemoryMessiShard implements MessiShard {
     }
 
     @Override
-    public void close() {
-        for (MemoryMessiQueuingConsumer queueingConsumer : queueingConsumers) {
-            queueingConsumer.close();
+    public boolean isClosed() {
+        return closed;
+    }
+
+    @Override
+    public synchronized void close() {
+        if (closed) {
+            return;
         }
-        queueingConsumers.clear();
-        for (MemoryMessiStreamingConsumer streamingConsumer : streamingConsumers) {
-            streamingConsumer.close();
+        closed = true;
+        for (AutoCloseable consumer : consumers.toArray(new AutoCloseable[0])) {
+            if (consumer instanceof MemoryMessiStreamingConsumer) {
+                ((MemoryMessiStreamingConsumer) consumer).close();
+            } else {
+                ((MemoryMessiQueuingConsumer) consumer).close();
+            }
         }
-        streamingConsumers.clear();
+        consumers.clear();
+    }
+
+    private void requireOpen() {
+        if (closed) {
+            throw new MessiClosedException("Shard " + data.id + " is closed");
+        }
     }
 }
