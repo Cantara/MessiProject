@@ -1,19 +1,22 @@
 package no.cantara.messi.sqs;
 
-import com.google.protobuf.InvalidProtocolBufferException;
-import com.google.protobuf.util.JsonFormat;
-import de.huxhorn.sulky.ulid.ULID;
 import no.cantara.messi.api.MessiClosedException;
+import no.cantara.messi.api.MessiException;
+import no.cantara.messi.api.MessiPartialPublishException;
 import no.cantara.messi.api.MessiProducer;
 import no.cantara.messi.api.MessiULIDUtils;
 import no.cantara.messi.protos.MessiMessage;
-import no.cantara.messi.protos.MessiUlid;
+import no.cantara.messi.spi.MessiMessages;
+import no.cantara.messi.spi.MessiSerialExecutor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import software.amazon.awssdk.awscore.exception.AwsServiceException;
+import software.amazon.awssdk.core.exception.AbortedException;
+import software.amazon.awssdk.core.exception.SdkClientException;
+import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.model.BatchResultErrorEntry;
 import software.amazon.awssdk.services.sqs.model.MessageAttributeValue;
-import software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest;
 import software.amazon.awssdk.services.sqs.model.SendMessageBatchRequestEntry;
 import software.amazon.awssdk.services.sqs.model.SendMessageBatchResponse;
 import software.amazon.awssdk.services.sqs.model.SendMessageBatchResultEntry;
@@ -24,35 +27,40 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
+/**
+ * Sends in batches within the limits of SQS. A message that SQS could not take is sent again, with the same ULID, a
+ * bounded number of times. Because an answer can be lost after SQS stored a message, a message can arrive twice.
+ */
 public class SQSMessiProducer implements MessiProducer {
 
-    private static Logger log = LoggerFactory.getLogger(SQSMessiProducer.class);
+    private static final Logger log = LoggerFactory.getLogger(SQSMessiProducer.class);
 
-    private final AtomicBoolean closed = new AtomicBoolean();
-    private final SqsClient sqsClient;
-    private final String queueNamePrefix;
-    private final String topic;
+    static final int MAX_BATCH_ENTRIES = 10;
+    static final int MAX_BATCH_BYTES = 256 * 1024; // a larger message is sent in a batch of its own
+    static final int MAX_MESSAGE_BYTES = 1024 * 1024;
+
+    private final SqsClient sqs;
+    private final SQSQueue queue;
     private final String queueUrl;
-    private final ULID ulid = new ULID();
-    private final AtomicReference<ULID.Value> prevUlid = new AtomicReference<>(ulid.nextValue());
+    private final String topic;
+    private final SQSMessiSettings settings;
+    private final Consumer<SQSMessiProducer> onClose;
+    private final MessiSerialExecutor async;
+    private volatile boolean closed;
 
-    public SQSMessiProducer(SqsClient sqsClient, String queueNamePrefix, String topic, boolean autocreateQueue) {
-        this.sqsClient = sqsClient;
-        this.queueNamePrefix = queueNamePrefix;
+    SQSMessiProducer(SqsClient sqs, SQSQueue queue, String topic, SQSMessiSettings settings, Consumer<SQSMessiProducer> onClose) {
+        this.sqs = sqs;
+        this.queue = queue;
+        this.queueUrl = queue.url();
         this.topic = topic;
-        String queueName = toQueueName(topic);
-        if (autocreateQueue) {
-            this.queueUrl = SQSUtils.createQueue(sqsClient, queueName);
-        } else {
-            this.queueUrl = SQSUtils.getQueueUrl(sqsClient, queueName);
-        }
+        this.settings = settings;
+        this.onClose = onClose;
+        this.async = new MessiSerialExecutor("messi-sqs-producer-" + topic);
     }
 
-    private String toQueueName(String topic) {
-        return queueNamePrefix + topic;
+    private record Outgoing(MessiMessage message, String body, MessageAttributeValue publishedAt, int size) {
     }
 
     @Override
@@ -61,164 +69,175 @@ public class SQSMessiProducer implements MessiProducer {
     }
 
     @Override
-    public void publish(MessiMessage... messiMessages) throws MessiClosedException {
-        if (closed.get()) {
-            throw new MessiClosedException();
+    public void publish(MessiMessage... messages) throws MessiClosedException {
+        requireOpen();
+        MessiMessages.requireNonNull(messages);
+        try {
+            async.awaitSubmitted();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new MessiException("Interrupted while waiting for publishAsync", e);
         }
-        if (messiMessages == null || messiMessages.length == 0) {
-            return;
-        }
-
-        List<MessiMessage> remainingMessages = new ArrayList<>();
-        for (int i = 0; i < messiMessages.length; i++) {
-            remainingMessages.add(messiMessages[i]);
-        }
-
-        for (int x = 1; remainingMessages.size() > 0; x++) {
-
-            String publishedAt = Instant.now().toString();
-
-            List<SendMessageBatchRequestEntry> entries = new ArrayList<>(messiMessages.length);
-            for (int i = 0; i < remainingMessages.size(); i++) {
-                MessiMessage messiMessage = remainingMessages.get(i);
-
-                ULID.Value ulid;
-                if (messiMessage.hasUlid()) {
-                    ulid = new ULID.Value(messiMessage.getUlid().getMsb(), messiMessage.getUlid().getLsb());
-                } else {
-                    ulid = MessiULIDUtils.nextMonotonicUlid(this.ulid, prevUlid.get());
-                    messiMessage = messiMessage.toBuilder()
-                            .setUlid(MessiUlid.newBuilder()
-                                    .setMsb(ulid.getMostSignificantBits())
-                                    .setLsb(ulid.getLeastSignificantBits())
-                                    .build())
-                            .build();
-                }
-                prevUlid.set(ulid);
-
-                String messiMessageJson;
-                try {
-                    messiMessageJson = JsonFormat.printer().print(messiMessage);
-                } catch (InvalidProtocolBufferException e) {
-                    throw new RuntimeException(e);
-                }
-                Map<String, MessageAttributeValue> sqsMessageAttributes = new LinkedHashMap<>();
-                sqsMessageAttributes.put("published_at", MessageAttributeValue.builder()
-                        .dataType("String")
-                        .stringValue(publishedAt)
-                        .build());
-                entries.add(SendMessageBatchRequestEntry.builder()
-                        .id(String.valueOf(i)) // batch-id
-                        .messageAttributes(sqsMessageAttributes)
-                        .messageBody(messiMessageJson)
-                        .build());
-            }
-            SendMessageBatchRequest sendMessageBatchRequest = SendMessageBatchRequest.builder()
-                    .queueUrl(queueUrl)
-                    .entries(entries)
-                    .build();
-
-            SendMessageBatchResponse response = sqsClient.sendMessageBatch(sendMessageBatchRequest);
-
-            if (!response.sdkHttpResponse().isSuccessful()) {
-                throw new RuntimeException(String.format("While putting records to SQS queue '%s'. statusCode=%s, text: '%s'",
-                        toQueueName(topic),
-                        response.sdkHttpResponse().statusCode(),
-                        response.sdkHttpResponse().statusText().orElse("")));
-            }
-
-            if (response.hasFailed() && response.failed().size() > 0) {
-
-                /*
-                 * At least one message failure
-                 */
-
-                List<BatchResultErrorEntry> failed = response.failed();
-
-                int successCount = remainingMessages.size() - failed.size();
-
-                log.warn("Failed to write all records to SQS, potentially re-ordering messages in batch. Attempt={}, successCount={}, failedCount={}", x, successCount, failed.size());
-
-                if (successCount > 0) {
-                    /*
-                     * At least one message was successfully published to SQS.
-                     */
-
-                    if (log.isTraceEnabled()) {
-                        List<SendMessageBatchResultEntry> successful = response.successful();
-                        for (int j = 0; j < remainingMessages.size(); j++) {
-                            MessiMessage message = remainingMessages.get(j);
-                            SendMessageBatchResultEntry successEntry = successful.get(j);
-                            String messageId = successEntry.messageId();
-                            // String sequenceNumber = successEntry.sequenceNumber(); // FIFO-queues onlu
-                            log.trace("Sent messages to SQS. ulid={}, messageId={}", MessiULIDUtils.toUlid(message.getUlid()), messageId);
-                        }
-                    }
-                }
-
-                List<MessiMessage> failedMessages = new ArrayList<>(failed.size());
-
-                for (BatchResultErrorEntry failedResultEntry : failed) {
-                    int i = Integer.parseInt(failedResultEntry.id());
-                    MessiMessage failedMessage = remainingMessages.get(i);
-                    failedMessages.add(failedMessage);
-
-                    String errorCode = failedResultEntry.code();
-                    if (errorCode != null) {
-                        if (log.isDebugEnabled()) {
-                            String errorMessage = failedResultEntry.message();
-                            log.trace("Message with ulid={} write to SQS failed. errorCode={}, errorMessage: {}", MessiULIDUtils.toUlid(failedMessage.getUlid()), errorCode, errorMessage);
-                        }
-                    }
-
-                    if (failedResultEntry.senderFault()) {
-                        String errorMessage = failedResultEntry.message();
-                        throw new IllegalArgumentException(String.format("Sender fault error from SQS server. code='%s', errorMessage='%s'. Message: %s", errorCode, errorMessage, failedMessage.toString()));
-                    }
-                }
-
-                remainingMessages = failedMessages;
-
-            } else {
-
-                /*
-                 * All messages were successfully published to SQS.
-                 */
-
-                if (log.isTraceEnabled()) {
-                    List<SendMessageBatchResultEntry> successful = response.successful();
-                    for (int j = 0; j < successful.size(); j++) {
-                        SendMessageBatchResultEntry successEntry = successful.get(j);
-                        MessiMessage message = remainingMessages.get(Integer.parseInt(successEntry.id()));
-                        String messageId = successEntry.messageId();
-                        // String sequenceNumber = successEntry.sequenceNumber(); // FIFO-queues onlu
-                        log.trace("Sent messages to SQS. ulid={}, messageId={}", MessiULIDUtils.toUlid(message.getUlid()), messageId);
-                    }
-                }
-
-                remainingMessages.clear();
-            }
-        }
+        send(messages);
     }
 
     @Override
-    public CompletableFuture<Void> publishAsync(MessiMessage... messiMessages) {
-        if (closed.get()) {
-            throw new MessiClosedException();
-        }
-        return CompletableFuture.supplyAsync(() -> {
-            publish(messiMessages);
+    public CompletableFuture<Void> publishAsync(MessiMessage... messages) {
+        requireOpen();
+        MessiMessages.requireNonNull(messages);
+        MessiMessage[] accepted = messages.clone();
+        return async.submit(stop -> {
+            send(accepted);
             return null;
-        });
+        }, null);
+    }
+
+    private void requireOpen() {
+        if (closed) {
+            throw new MessiClosedException("The producer of topic " + topic + " is closed");
+        }
+    }
+
+    private void send(MessiMessage[] messages) {
+        List<Outgoing> outgoing = prepare(messages);
+        List<Outgoing> published = new ArrayList<>();
+        List<Outgoing> unpublished = new ArrayList<>();
+        Throwable failure = null;
+        int next = 0;
+        while (next < outgoing.size() && failure == null) {
+            List<Outgoing> batch = new ArrayList<>();
+            int bytes = 0;
+            while (next < outgoing.size() && batch.size() < MAX_BATCH_ENTRIES
+                    && (batch.isEmpty() || bytes + outgoing.get(next).size() <= MAX_BATCH_BYTES)) {
+                bytes += outgoing.get(next).size();
+                batch.add(outgoing.get(next++));
+            }
+            failure = sendBatch(batch, published, unpublished);
+        }
+        if (failure == null) {
+            return;
+        }
+        unpublished.addAll(outgoing.subList(next, outgoing.size()));
+        if (published.isEmpty()) {
+            throw new MessiException("Nothing was published to " + queue.name() + ": " + failure.getMessage(), failure);
+        }
+        throw new MessiPartialPublishException(
+                String.format("%d of %d messages were published to %s: %s", published.size(), outgoing.size(),
+                        queue.name(), failure.getMessage()),
+                failure, messagesOf(published), messagesOf(unpublished));
+    }
+
+    private static List<MessiMessage> messagesOf(List<Outgoing> outgoing) {
+        return outgoing.stream().map(Outgoing::message).toList();
+    }
+
+    /**
+     * Everything that can refuse a message happens before anything is sent.
+     */
+    private List<Outgoing> prepare(MessiMessage[] messages) {
+        for (MessiMessage message : messages) {
+            queue.ulids.validate(message);
+        }
+        MessageAttributeValue publishedAt = SQSMessageCodec.publishedAt(Instant.now());
+        List<Outgoing> outgoing = new ArrayList<>(messages.length);
+        for (MessiMessage message : messages) {
+            MessiMessage identified = message.toBuilder()
+                    .setUlid(MessiULIDUtils.toMessiUlid(queue.ulids.assign(message)))
+                    .build();
+            String body = SQSMessageCodec.body(identified);
+            int size = SQSMessageCodec.size(body, publishedAt);
+            if (size > MAX_MESSAGE_BYTES) {
+                throw new IllegalArgumentException("A message of " + size + " bytes is larger than SQS takes ("
+                        + MAX_MESSAGE_BYTES + "), external id: " + message.getExternalId());
+            }
+            outgoing.add(new Outgoing(identified, body, publishedAt, size));
+        }
+        return outgoing;
+    }
+
+    /**
+     * @return what kept some of the batch from being published, or null
+     */
+    private Throwable sendBatch(List<Outgoing> batch, List<Outgoing> published, List<Outgoing> unpublished) {
+        Map<String, Outgoing> pending = new LinkedHashMap<>();
+        for (int i = 0; i < batch.size(); i++) {
+            pending.put(Integer.toString(i), batch.get(i));
+        }
+        List<Outgoing> refused = new ArrayList<>();
+        Throwable failure = null;
+        for (int attempt = 1; !pending.isEmpty() && attempt <= settings.publishAttempts(); attempt++) {
+            if (attempt > 1 && !pause(attempt - 1)) {
+                failure = new InterruptedException("Interrupted while waiting to send again");
+                break;
+            }
+            try {
+                SendMessageBatchResponse response = sqs.sendMessageBatch(request -> request.queueUrl(queueUrl)
+                        .entries(entries(pending)));
+                for (SendMessageBatchResultEntry sent : response.successful()) {
+                    published.add(pending.remove(sent.id()));
+                }
+                for (BatchResultErrorEntry error : response.failed()) {
+                    failure = new MessiException("SQS did not take a message: " + error.code() + " " + error.message());
+                    if (Boolean.TRUE.equals(error.senderFault())) {
+                        refused.add(pending.remove(error.id()));
+                    }
+                }
+                log.debug("Sent a batch to {}, attempt {}: {} left, {} refused", queue.name(), attempt, pending.size(), refused.size());
+            } catch (AbortedException e) {
+                Thread.currentThread().interrupt();
+                failure = e;
+                break;
+            } catch (SdkException e) {
+                failure = e;
+                if (!worthAnotherAttempt(e)) {
+                    break;
+                }
+            }
+        }
+        if (pending.isEmpty() && refused.isEmpty()) {
+            return null;
+        }
+        unpublished.addAll(refused);
+        unpublished.addAll(pending.values());
+        return failure != null ? failure : new MessiException("SQS did not answer for all messages of a batch");
+    }
+
+    private static List<SendMessageBatchRequestEntry> entries(Map<String, Outgoing> pending) {
+        return pending.entrySet().stream()
+                .map(entry -> SendMessageBatchRequestEntry.builder()
+                        .id(entry.getKey())
+                        .messageBody(entry.getValue().body())
+                        .messageAttributes(Map.of(SQSMessageCodec.PUBLISHED_AT, entry.getValue().publishedAt()))
+                        .build())
+                .toList();
+    }
+
+    private static boolean worthAnotherAttempt(SdkException e) {
+        if (e instanceof AwsServiceException service) {
+            return service.isThrottlingException() || service.statusCode() >= 500;
+        }
+        return e instanceof SdkClientException; // the network
+    }
+
+    private boolean pause(int attemptsMade) {
+        try {
+            Thread.sleep(Math.min(5_000, settings.publishBackoffMillis() << Math.min(attemptsMade - 1, 16)));
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
     }
 
     @Override
     public boolean isClosed() {
-        return closed.get();
+        return closed;
     }
 
     @Override
     public void close() {
-        closed.set(true);
+        closed = true;
+        async.drainAndClose();
+        onClose.accept(this);
     }
 }
