@@ -28,7 +28,9 @@ MessiClient ─ topicOf(name) ─> MessiTopic ─ shardOf(id) ─> MessiShard �
 - Closing is idempotent. Closing a parent closes every child, and `isClosed()` of each says so.
 - A call on a closed object throws `MessiClosedException`.
 - Closing a consumer wakes a blocked `receive` with `MessiClosedException` and fails pending futures with it.
-- Closing a producer first finishes what `publishAsync` had accepted.
+- Closing a producer first finishes what `publishAsync` had accepted. If messages of a finished call could not be
+  stored, closing throws.
+- `publish` waits for the `publishAsync` calls the producer accepted before it, so it cannot overtake them.
 
 ## Interrupts and errors
 

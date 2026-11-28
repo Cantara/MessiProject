@@ -1,5 +1,8 @@
 package no.cantara.messi.tck;
 
+import static org.testng.Assert.expectThrows;
+import java.util.concurrent.ExecutionException;
+import no.cantara.messi.api.MessiClosedException;
 import com.google.protobuf.ByteString;
 import no.cantara.messi.api.MessiProducer;
 import no.cantara.messi.api.MessiQueuingAsyncMessageHandle;
@@ -120,6 +123,40 @@ public abstract class MessiQueuingTck extends AbstractMessiTck {
             handle.ack().get(patience().toMillis(), TimeUnit.MILLISECONDS);
             assertNull(receiveNothing(consumer));
         }
+    }
+
+    @Test
+    @Requires({Capability.QUEUING, Capability.RETAINS})
+    public void thatReceiveKeepsItsTimeoutBesideAPendingReceiveAsync() throws Exception {
+        try (MessiQueuingConsumer consumer = shard.queuingConsumer()) {
+            consumer.receiveAsync();
+            long start = System.nanoTime();
+            assertNull(receiveNothing(consumer));
+            assertTrue(System.nanoTime() - start < patience().toNanos() / 2, "receive did not keep its timeout");
+        }
+    }
+
+    @Test
+    @Requires({Capability.QUEUING, Capability.RETAINS})
+    public void thatACancelledReceiveAsyncLeavesTheMessage() throws Exception {
+        try (MessiQueuingConsumer consumer = shard.queuingConsumer()) {
+            consumer.receiveAsync().cancel(false);
+            publish("a");
+            MessiQueuingMessageHandle handle = receive(consumer);
+            assertEquals(handle.message().getExternalId(), "a");
+            handle.ack();
+        }
+    }
+
+    @Test
+    @Requires({Capability.QUEUING})
+    public void thatCloseFailsAPendingReceiveAsync() throws Exception {
+        MessiQueuingConsumer consumer = shard.queuingConsumer();
+        CompletableFuture<? extends MessiQueuingAsyncMessageHandle> pending = consumer.receiveAsync();
+        consumer.close();
+        ExecutionException failure = expectThrows(ExecutionException.class,
+                () -> pending.get(patience().toMillis(), TimeUnit.MILLISECONDS));
+        assertTrue(failure.getCause() instanceof MessiClosedException, String.valueOf(failure.getCause()));
     }
 
     @Test
