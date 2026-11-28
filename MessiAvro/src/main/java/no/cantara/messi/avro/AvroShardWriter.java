@@ -75,7 +75,8 @@ final class AvroShardWriter {
     private final Path folder;
     private final FileChannel lockChannel;
     private final FileLock folderLock;
-    private final ReentrantLock appendLock = new ReentrantLock();
+    // fair: a flush switches back-pressure off while it waits, so publishers must not be able to overtake it
+    private final ReentrantLock appendLock = new ReentrantLock(true);
 
     // guarded by appendLock
     private AvroSegments.Tail tail; // the last segment this writer sealed or found
