@@ -1,16 +1,23 @@
 # MessiProject
 
-> Messi POM Project
+> Messaging and streaming for Java: one API over memory, files, S3, Cloud Storage, SQS and Kinesis.
 
 Part of the [Cantara](https://wiki.cantara.no) open source ecosystem.
-Apache-2.0. Shell.
+Apache-2.0. Java 17.
 
 ## Structured Navigation (for AI agents)
 
-This repository ships a KCP v0.14 manifest:
+This repository ships a KCP v0.26 manifest:
 https://raw.githubusercontent.com/Cantara/MessiProject/main/knowledge.yaml
 
 Signing key (delegated to Cantara org): https://wiki.cantara.no/.well-known/kcp-signing-key.pub
+
+## Documentation
+
+- [README](README.md)
+- [Contract](docs/contract.md)
+- [Providers and configuration](docs/providers.md)
+- [Migrating from 0.12](docs/migration-0.12-to-1.0.md)
 
 ## Related
 

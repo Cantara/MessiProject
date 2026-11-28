@@ -2,8 +2,8 @@ entity:
   name: Messi
   type: open-source-library
   description: >
-    Messaging and streaming abstraction for Java: one API over memory, local files, AWS S3, Google Cloud
-    Storage, AWS SQS and AWS Kinesis.
+    Messaging and streaming abstraction for Java: one API over memory, local files, Amazon S3, Google Cloud
+    Storage, Amazon SQS and Amazon Kinesis.
 
 authority:
   owner: Cantara — Norwegian Software Development Foundation
@@ -40,6 +40,38 @@ units:
     audience: [human, agent, developer]
     validated: "2026-11-28"
     triggers: [overview, install, usage, messi, getting started]
+
+  - id: contract
+    path: docs/contract.md
+    intent: "What does every Messi provider guarantee about order, close, errors, cursors and queues?"
+    scope: global
+    audience: [human, agent, developer]
+    validated: "2026-11-28"
+    triggers: [contract, ordering, cursor, checkpoint, semantics]
+
+  - id: providers
+    path: docs/providers.md
+    intent: "What does each provider support, which configuration keys does it take, and what are its limits?"
+    scope: global
+    audience: [human, agent, developer]
+    validated: "2026-11-28"
+    triggers: [provider, configuration, s3, gcs, sqs, kinesis, filesystem, durability, permissions]
+
+  - id: migration
+    path: docs/migration-0.12-to-1.0.md
+    intent: "How do I move from Messi 0.12 to 1.0?"
+    scope: global
+    audience: [human, agent, developer]
+    validated: "2026-11-28"
+    triggers: [migration, upgrade, breaking changes]
+
+  - id: changelog
+    path: CHANGELOG.md
+    intent: "What changed in each Messi version?"
+    scope: global
+    audience: [human, agent, developer]
+    validated: "2026-11-28"
+    triggers: [changelog, release]
 
 # Serving Endpoint Binding (KCP SPEC v0.26 §3.12): authoritative manifest URL
 # and authorized MCP representative. Ignored by pre-0.26 verifiers.
