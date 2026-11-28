@@ -36,6 +36,7 @@ public class MemoryMessiQueuingConsumer implements MessiQueuingConsumer {
 
     @Override
     public MessiQueuingMessageHandle receive(int timeout, TimeUnit unit) throws InterruptedException, MessiClosedException {
+        async.settle(); // a cancelled receive has put its message back
         Integer index = take(unit.toNanos(timeout));
         return index == null ? null : new Handle(index);
     }
