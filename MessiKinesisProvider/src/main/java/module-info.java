@@ -1,5 +1,5 @@
 module messi.provider.kinesis {
-    requires messi.sdk;
+    requires transitive messi.sdk;
     requires property.config;
 
     requires org.slf4j;

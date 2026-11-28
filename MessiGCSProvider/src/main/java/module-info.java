@@ -1,5 +1,5 @@
 module messi.provider.gcs {
-    requires messi.sdk;
+    requires transitive messi.sdk;
     requires messi.provider.filesystem;
     requires property.config;
 

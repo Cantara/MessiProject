@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>no.cantara.messi</groupId>
+        <artifactId>messi-project</artifactId>
+        <version>1.0.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>messi-bom</artifactId>
+    <packaging>pom</packaging>
+
+    <name>Messi BOM</name>
+    <description>Bill of materials: one version for every Messi artifact</description>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>no.cantara.messi</groupId>
+                <artifactId>messi-sdk</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>no.cantara.messi</groupId>
+                <artifactId>messi-filesystem-provider</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>no.cantara.messi</groupId>
+                <artifactId>messi-s3-provider</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>no.cantara.messi</groupId>
+                <artifactId>messi-gcs-provider</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>no.cantara.messi</groupId>
+                <artifactId>messi-sqs-provider</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>no.cantara.messi</groupId>
+                <artifactId>messi-kinesis-provider</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+</project>

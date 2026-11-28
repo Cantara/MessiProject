@@ -1,8 +1,8 @@
 module messi.sdk {
-    requires property.config;
+    requires transitive property.config;
     requires org.slf4j;
-    requires com.google.protobuf;
-    requires de.huxhorn.sulky.ulid;
+    requires transitive com.google.protobuf;
+    requires transitive de.huxhorn.sulky.ulid;
 
     provides no.cantara.messi.api.MessiClientFactory with
             no.cantara.messi.discard.DiscardingMessiClientFactory,

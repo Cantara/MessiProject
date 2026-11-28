@@ -1,5 +1,7 @@
 /.idea/
 target/
-/*.log
-/*.iml
+*.log
+*.iml
 .DS_Store
+*.releaseBackup
+release.properties

@@ -1,7 +1,7 @@
 module messi.provider.s3 {
     requires java.base;
 
-    requires messi.sdk;
+    requires transitive messi.sdk;
     requires messi.provider.filesystem;
     requires property.config;
 
